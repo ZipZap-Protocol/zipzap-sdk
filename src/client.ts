@@ -2,6 +2,7 @@ import {
   createPublicClient,
   decodeEventLog,
   encodeFunctionData,
+  encodePacked,
   formatEther,
   formatUnits,
   http,
@@ -12,6 +13,8 @@ import {
 import { arbitrum, base } from "viem/chains";
 import { Connection, LAMPORTS_PER_SOL, PublicKey, VersionedTransaction } from "@solana/web3.js";
 import {
+  AERODROME_ROUTER_ABI,
+  CAMELOT_V2_ROUTER_ABI,
   ChainConfig,
   ERC20_ABI,
   QUOTER_V2_ABI,
@@ -320,40 +323,26 @@ export class ZipZapClient {
 
     const client = this.getEvmClient(chain);
     const dex = chain.dex;
+    const zipZapRouter = chain.routerAddress!;
 
-    const quoteV3Tier = async (fee: number, amt: bigint) => {
-      try {
-        const res = await client.readContract({
-          address: dex.quoterV3,
-          abi: QUOTER_V2_ABI,
-          functionName: "quoteExactInputSingle",
-          args: [{ tokenIn: poolTokenIn, tokenOut: poolTokenOut, amountIn: amt, fee, sqrtPriceLimitX96: 0n }],
-        });
-        const out = (res as readonly [bigint, bigint, number, bigint])[0];
-        if (out <= 0n) return null;
-        return { dex: `${dex.v3DexName} (${fee / 10000}%)`, protocol: "v3" as const, feeTier: fee, amountOut: out };
-      } catch {
-        return null;
-      }
-    };
+    interface EvmCandidate {
+      dex: string;
+      venue: "v3" | "v2" | "aerodrome" | "camelotV2";
+      hops: 1 | 2;
+      feeTier?: number;
+      path: string[];
+      amountOut: bigint;
+      requote: (amt: bigint) => Promise<bigint | null>;
+      encodeStep: (amt: bigint, deadline: bigint) => {
+        protocol: number;
+        pool: `0x${string}`;
+        tokenIn: `0x${string}`;
+        tokenOut: `0x${string}`;
+        data: `0x${string}`;
+      };
+    }
 
-    const quoteV2 = async (amt: bigint) => {
-      try {
-        const amounts = (await client.readContract({
-          address: dex.v2Router,
-          abi: V2_ROUTER_ABI,
-          functionName: "getAmountsOut",
-          args: [amt, [poolTokenIn, poolTokenOut]],
-        })) as readonly bigint[];
-        const out = amounts[amounts.length - 1];
-        if (!out || out <= 0n) return null;
-        return { dex: dex.v2DexName, protocol: "v2" as const, feeTier: undefined, amountOut: out };
-      } catch {
-        return null;
-      }
-    };
-
-    const encodeV3 = (fee: number, amt: bigint, deadline: bigint) =>
+    const encodeV3Single = (fee: number, amt: bigint, deadline: bigint): `0x${string}` =>
       dex.v3Style === "swapRouterV1"
         ? encodeFunctionData({
             abi: V3_ROUTER_V1_ABI,
@@ -363,7 +352,7 @@ export class ZipZapClient {
                 tokenIn: poolTokenIn,
                 tokenOut: poolTokenOut,
                 fee,
-                recipient: chain.routerAddress!,
+                recipient: zipZapRouter,
                 deadline,
                 amountIn: amt,
                 amountOutMinimum: 0n,
@@ -379,7 +368,7 @@ export class ZipZapClient {
                 tokenIn: poolTokenIn,
                 tokenOut: poolTokenOut,
                 fee,
-                recipient: chain.routerAddress!,
+                recipient: zipZapRouter,
                 amountIn: amt,
                 amountOutMinimum: 0n,
                 sqrtPriceLimitX96: 0n,
@@ -387,17 +376,356 @@ export class ZipZapClient {
             ],
           });
 
-    const encodeV2 = (amt: bigint, deadline: bigint) =>
-      encodeFunctionData({
-        abi: V2_ROUTER_ABI,
-        functionName: "swapExactTokensForTokens",
-        args: [amt, 0n, [poolTokenIn, poolTokenOut], chain.routerAddress!, deadline],
-      });
+    const encodeV3Multi = (packedPath: `0x${string}`, amt: bigint, deadline: bigint): `0x${string}` =>
+      dex.v3Style === "swapRouterV1"
+        ? encodeFunctionData({
+            abi: V3_ROUTER_V1_ABI,
+            functionName: "exactInput",
+            args: [{ path: packedPath, recipient: zipZapRouter, deadline, amountIn: amt, amountOutMinimum: 0n }],
+          })
+        : encodeFunctionData({
+            abi: SWAPROUTER02_ABI,
+            functionName: "exactInput",
+            args: [{ path: packedPath, recipient: zipZapRouter, amountIn: amt, amountOutMinimum: 0n }],
+          });
 
-    const candidates = (
-      await Promise.all([...V3_FEE_TIERS.map((f) => quoteV3Tier(f, atomicAmountIn)), quoteV2(atomicAmountIn)])
-    )
-      .filter((r): r is NonNullable<typeof r> => r !== null)
+    const quoteTasks: Array<Promise<EvmCandidate | null>> = [];
+
+    // 1. Direct V3 (all 4 fee tiers)
+    for (const fee of V3_FEE_TIERS) {
+      const qFn = async (amt: bigint): Promise<bigint | null> => {
+        try {
+          const res = await client.readContract({
+            address: dex.quoterV3,
+            abi: QUOTER_V2_ABI,
+            functionName: "quoteExactInputSingle",
+            args: [{ tokenIn: poolTokenIn, tokenOut: poolTokenOut, amountIn: amt, fee, sqrtPriceLimitX96: 0n }],
+          });
+          const out = (res as readonly [bigint, bigint, number, bigint])[0];
+          return out > 0n ? out : null;
+        } catch {
+          return null;
+        }
+      };
+      quoteTasks.push(
+        qFn(atomicAmountIn).then((out) =>
+          out
+            ? {
+                dex: `${dex.v3DexName} (${fee / 10000}%)`,
+                venue: "v3",
+                hops: 1,
+                feeTier: fee,
+                path: [poolTokenIn, poolTokenOut],
+                amountOut: out,
+                requote: qFn,
+                encodeStep: (amt, deadline) => ({
+                  protocol: 2,
+                  pool: dex.v3Router,
+                  tokenIn: poolTokenIn,
+                  tokenOut: poolTokenOut,
+                  data: encodeV3Single(fee, amt, deadline),
+                }),
+              }
+            : null
+        )
+      );
+    }
+
+    // 2. Direct V2
+    const quoteV2Path = (v2Addr: `0x${string}`, path: `0x${string}`[]) => async (amt: bigint): Promise<bigint | null> => {
+      try {
+        const amounts = (await client.readContract({
+          address: v2Addr,
+          abi: V2_ROUTER_ABI,
+          functionName: "getAmountsOut",
+          args: [amt, path],
+        })) as readonly bigint[];
+        const out = amounts[amounts.length - 1];
+        return out && out > 0n ? out : null;
+      } catch {
+        return null;
+      }
+    };
+
+    {
+      const directPath: `0x${string}`[] = [poolTokenIn, poolTokenOut];
+      const qFn = quoteV2Path(dex.v2Router, directPath);
+      quoteTasks.push(
+        qFn(atomicAmountIn).then((out) =>
+          out
+            ? {
+                dex: dex.v2DexName,
+                venue: "v2",
+                hops: 1,
+                path: directPath,
+                amountOut: out,
+                requote: qFn,
+                encodeStep: (amt, deadline) => ({
+                  protocol: 2,
+                  pool: dex.v2Router,
+                  tokenIn: poolTokenIn,
+                  tokenOut: poolTokenOut,
+                  data: encodeFunctionData({
+                    abi: V2_ROUTER_ABI,
+                    functionName: "swapExactTokensForTokens",
+                    args: [amt, 0n, directPath, zipZapRouter, deadline],
+                  }),
+                }),
+              }
+            : null
+        )
+      );
+    }
+
+    // 3. Direct Aerodrome (Base — volatile & stable)
+    if (dex.aerodrome) {
+      const aero = dex.aerodrome;
+      for (const stable of [false, true]) {
+        const routesArg = [{ from: poolTokenIn, to: poolTokenOut, stable, factory: aero.factory }];
+        const qFn = async (amt: bigint): Promise<bigint | null> => {
+          try {
+            const amounts = (await client.readContract({
+              address: aero.router,
+              abi: AERODROME_ROUTER_ABI,
+              functionName: "getAmountsOut",
+              args: [amt, routesArg],
+            })) as readonly bigint[];
+            const out = amounts[amounts.length - 1];
+            return out && out > 0n ? out : null;
+          } catch {
+            return null;
+          }
+        };
+        quoteTasks.push(
+          qFn(atomicAmountIn).then((out) =>
+            out
+              ? {
+                  dex: `${aero.dexName} (${stable ? "Stable" : "Volatile"})`,
+                  venue: "aerodrome",
+                  hops: 1,
+                  path: [poolTokenIn, poolTokenOut],
+                  amountOut: out,
+                  requote: qFn,
+                  encodeStep: (amt, deadline) => ({
+                    protocol: 2,
+                    pool: aero.router,
+                    tokenIn: poolTokenIn,
+                    tokenOut: poolTokenOut,
+                    data: encodeFunctionData({
+                      abi: AERODROME_ROUTER_ABI,
+                      functionName: "swapExactTokensForTokens",
+                      args: [amt, 0n, routesArg, zipZapRouter, deadline],
+                    }),
+                  }),
+                }
+              : null
+          )
+        );
+      }
+    }
+
+    // 4. Direct Camelot V2 (Arbitrum)
+    if (dex.camelotV2) {
+      const cam = dex.camelotV2;
+      const directPath: `0x${string}`[] = [poolTokenIn, poolTokenOut];
+      const qFn = quoteV2Path(cam.router, directPath);
+      quoteTasks.push(
+        qFn(atomicAmountIn).then((out) =>
+          out
+            ? {
+                dex: cam.dexName,
+                venue: "camelotV2",
+                hops: 1,
+                path: directPath,
+                amountOut: out,
+                requote: qFn,
+                encodeStep: (amt, deadline) => ({
+                  protocol: 2,
+                  pool: cam.router,
+                  tokenIn: poolTokenIn,
+                  tokenOut: poolTokenOut,
+                  data: encodeFunctionData({
+                    abi: CAMELOT_V2_ROUTER_ABI,
+                    functionName: "swapExactTokensForTokensSupportingFeeOnTransferTokens",
+                    args: [amt, 0n, directPath, zipZapRouter, ZERO_ADDRESS, deadline],
+                  }),
+                }),
+              }
+            : null
+        )
+      );
+    }
+
+    // 5. 2-Hop Multi-Hop Routes via Chain Hub Tokens (WETH / WKAIA / USDC / USDT)
+    const hubs = (dex.hubTokens || []).filter(
+      (h) => h.toLowerCase() !== poolTokenIn.toLowerCase() && h.toLowerCase() !== poolTokenOut.toLowerCase()
+    );
+    const v3TwoHopFees: Array<[number, number]> = [
+      [500, 500],
+      [3000, 500],
+      [500, 3000],
+      [3000, 3000],
+    ];
+
+    for (const hub of hubs) {
+      const hubSym = resolveToken(chainId, hub)?.symbol || hub.slice(0, 6);
+      const twoHopPath: `0x${string}`[] = [poolTokenIn, hub, poolTokenOut];
+
+      // 5a. V3 2-hop
+      for (const [f1, f2] of v3TwoHopFees) {
+        const packedPath = encodePacked(
+          ["address", "uint24", "address", "uint24", "address"],
+          [poolTokenIn, f1, hub, f2, poolTokenOut]
+        );
+        const qFn = async (amt: bigint): Promise<bigint | null> => {
+          try {
+            const res = await client.readContract({
+              address: dex.quoterV3,
+              abi: QUOTER_V2_ABI,
+              functionName: "quoteExactInput",
+              args: [packedPath, amt],
+            });
+            const out = (res as readonly [bigint, readonly bigint[], readonly number[], bigint])[0];
+            return out > 0n ? out : null;
+          } catch {
+            return null;
+          }
+        };
+        quoteTasks.push(
+          qFn(atomicAmountIn).then((out) =>
+            out
+              ? {
+                  dex: `${dex.v3DexName} 2-Hop via ${hubSym} (${f1 / 10000}%+${f2 / 10000}%)`,
+                  venue: "v3",
+                  hops: 2,
+                  path: twoHopPath,
+                  amountOut: out,
+                  requote: qFn,
+                  encodeStep: (amt, deadline) => ({
+                    protocol: 2,
+                    pool: dex.v3Router,
+                    tokenIn: poolTokenIn,
+                    tokenOut: poolTokenOut,
+                    data: encodeV3Multi(packedPath, amt, deadline),
+                  }),
+                }
+              : null
+          )
+        );
+      }
+
+      // 5b. V2 2-hop
+      {
+        const qFn = quoteV2Path(dex.v2Router, twoHopPath);
+        quoteTasks.push(
+          qFn(atomicAmountIn).then((out) =>
+            out
+              ? {
+                  dex: `${dex.v2DexName} 2-Hop via ${hubSym}`,
+                  venue: "v2",
+                  hops: 2,
+                  path: twoHopPath,
+                  amountOut: out,
+                  requote: qFn,
+                  encodeStep: (amt, deadline) => ({
+                    protocol: 2,
+                    pool: dex.v2Router,
+                    tokenIn: poolTokenIn,
+                    tokenOut: poolTokenOut,
+                    data: encodeFunctionData({
+                      abi: V2_ROUTER_ABI,
+                      functionName: "swapExactTokensForTokens",
+                      args: [amt, 0n, twoHopPath, zipZapRouter, deadline],
+                    }),
+                  }),
+                }
+              : null
+          )
+        );
+      }
+
+      // 5c. Aerodrome 2-hop (Base)
+      if (dex.aerodrome) {
+        const aero = dex.aerodrome;
+        const routesArg = [
+          { from: poolTokenIn, to: hub, stable: false, factory: aero.factory },
+          { from: hub, to: poolTokenOut, stable: false, factory: aero.factory },
+        ];
+        const qFn = async (amt: bigint): Promise<bigint | null> => {
+          try {
+            const amounts = (await client.readContract({
+              address: aero.router,
+              abi: AERODROME_ROUTER_ABI,
+              functionName: "getAmountsOut",
+              args: [amt, routesArg],
+            })) as readonly bigint[];
+            const out = amounts[amounts.length - 1];
+            return out && out > 0n ? out : null;
+          } catch {
+            return null;
+          }
+        };
+        quoteTasks.push(
+          qFn(atomicAmountIn).then((out) =>
+            out
+              ? {
+                  dex: `${aero.dexName} 2-Hop via ${hubSym}`,
+                  venue: "aerodrome",
+                  hops: 2,
+                  path: twoHopPath,
+                  amountOut: out,
+                  requote: qFn,
+                  encodeStep: (amt, deadline) => ({
+                    protocol: 2,
+                    pool: aero.router,
+                    tokenIn: poolTokenIn,
+                    tokenOut: poolTokenOut,
+                    data: encodeFunctionData({
+                      abi: AERODROME_ROUTER_ABI,
+                      functionName: "swapExactTokensForTokens",
+                      args: [amt, 0n, routesArg, zipZapRouter, deadline],
+                    }),
+                  }),
+                }
+              : null
+          )
+        );
+      }
+
+      // 5d. Camelot V2 2-hop (Arbitrum)
+      if (dex.camelotV2) {
+        const cam = dex.camelotV2;
+        const qFn = quoteV2Path(cam.router, twoHopPath);
+        quoteTasks.push(
+          qFn(atomicAmountIn).then((out) =>
+            out
+              ? {
+                  dex: `${cam.dexName} 2-Hop via ${hubSym}`,
+                  venue: "camelotV2",
+                  hops: 2,
+                  path: twoHopPath,
+                  amountOut: out,
+                  requote: qFn,
+                  encodeStep: (amt, deadline) => ({
+                    protocol: 2,
+                    pool: cam.router,
+                    tokenIn: poolTokenIn,
+                    tokenOut: poolTokenOut,
+                    data: encodeFunctionData({
+                      abi: CAMELOT_V2_ROUTER_ABI,
+                      functionName: "swapExactTokensForTokensSupportingFeeOnTransferTokens",
+                      args: [amt, 0n, twoHopPath, zipZapRouter, ZERO_ADDRESS, deadline],
+                    }),
+                  }),
+                }
+              : null
+          )
+        );
+      }
+    }
+
+    const candidates = (await Promise.all(quoteTasks))
+      .filter((r): r is EvmCandidate => r !== null)
       .sort((a, b) => (b.amountOut > a.amountOut ? 1 : b.amountOut < a.amountOut ? -1 : 0));
 
     if (candidates.length === 0) {
@@ -405,8 +733,7 @@ export class ZipZapClient {
     }
 
     const bestSingle = candidates[0];
-    const bestV3 = candidates.find((c) => c.protocol === "v3");
-    const bestV2 = candidates.find((c) => c.protocol === "v2");
+    const secondVenue = candidates.find((c) => c.venue !== bestSingle.venue);
     const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
 
     let estimatedOutput = bestSingle.amountOut;
@@ -417,57 +744,31 @@ export class ZipZapClient {
         shareBps: 10000,
         label: `100% ${bestSingle.dex}`,
         expectedOutput: bestSingle.amountOut.toString(),
-        steps: [
-          {
-            protocol: 2,
-            pool: bestSingle.protocol === "v3" ? dex.v3Router : dex.v2Router,
-            tokenIn: poolTokenIn,
-            tokenOut: poolTokenOut,
-            data:
-              bestSingle.protocol === "v3"
-                ? encodeV3(bestSingle.feeTier!, atomicAmountIn, deadline)
-                : encodeV2(atomicAmountIn, deadline),
-          },
-        ],
+        steps: [bestSingle.encodeStep(atomicAmountIn, deadline)],
       },
     ];
 
-    if (bestV3 && bestV2 && atomicAmountIn >= 10000n) {
-      const amtV3 = (atomicAmountIn * 6000n) / 10000n;
-      const amtV2 = atomicAmountIn - amtV3;
-      const [sV3, sV2] = await Promise.all([quoteV3Tier(bestV3.feeTier!, amtV3), quoteV2(amtV2)]);
-      if (sV3 && sV2 && sV3.amountOut + sV2.amountOut > estimatedOutput) {
-        estimatedOutput = sV3.amountOut + sV2.amountOut;
+    // Check if a 60/40 cross-venue split beats the best single route
+    if (secondVenue && atomicAmountIn >= 10000n) {
+      const amt1 = (atomicAmountIn * 6000n) / 10000n;
+      const amt2 = atomicAmountIn - amt1;
+      const [out1, out2] = await Promise.all([bestSingle.requote(amt1), secondVenue.requote(amt2)]);
+      if (out1 && out2 && out1 + out2 > estimatedOutput) {
+        estimatedOutput = out1 + out2;
         isSplitRoute = true;
-        bestDex = `Split: 60% ${bestV3.dex} + 40% ${bestV2.dex}`;
+        bestDex = `Split: 60% ${bestSingle.dex} + 40% ${secondVenue.dex}`;
         routes = [
           {
             shareBps: 6000,
-            label: `60% ${bestV3.dex}`,
-            expectedOutput: sV3.amountOut.toString(),
-            steps: [
-              {
-                protocol: 2,
-                pool: dex.v3Router,
-                tokenIn: poolTokenIn,
-                tokenOut: poolTokenOut,
-                data: encodeV3(bestV3.feeTier!, amtV3, deadline),
-              },
-            ],
+            label: `60% ${bestSingle.dex}`,
+            expectedOutput: out1.toString(),
+            steps: [bestSingle.encodeStep(amt1, deadline)],
           },
           {
             shareBps: 4000,
-            label: `40% ${bestV2.dex}`,
-            expectedOutput: sV2.amountOut.toString(),
-            steps: [
-              {
-                protocol: 2,
-                pool: dex.v2Router,
-                tokenIn: poolTokenIn,
-                tokenOut: poolTokenOut,
-                data: encodeV2(amtV2, deadline),
-              },
-            ],
+            label: `40% ${secondVenue.dex}`,
+            expectedOutput: out2.toString(),
+            steps: [secondVenue.encodeStep(amt2, deadline)],
           },
         ];
       }
@@ -484,6 +785,7 @@ export class ZipZapClient {
       routerAddress: chain.routerAddress,
       bestDex,
       isSplitRoute,
+      hops: bestSingle.hops,
       tokenIn: {
         address: isNativeIn ? ZERO_ADDRESS : poolTokenIn,
         symbol: tokenInInfo?.symbol || (isNativeIn ? chain.nativeCurrency.symbol : "ERC20"),
@@ -504,10 +806,12 @@ export class ZipZapClient {
       formattedMinOutput: formatUnits(minOutput, outDecimals),
       slippageToleranceBps,
       recipient: recipient || ZERO_ADDRESS,
-      candidates: candidates.map((c) => ({
+      candidates: candidates.slice(0, 10).map((c) => ({
         dex: c.dex,
-        protocol: c.protocol,
+        venue: c.venue,
+        hops: c.hops,
         feeTier: c.feeTier,
+        path: c.path,
         amountOut: c.amountOut.toString(),
         formattedOut: formatUnits(c.amountOut, outDecimals),
       })),

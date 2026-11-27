@@ -10,7 +10,7 @@
 
 ## Features
 
-- **Live On-Chain EVM Quoting:** Queries all Uniswap V3 / DragonSwap V3 fee tiers (`0.01%`, `0.05%`, `0.30%`, `1.00%`) + V2 routers in parallel with automatic 60/40 split-route optimization.
+- **Live On-Chain Multi-DEX & Multi-Hop EVM Quoting:** Queries Uniswap V3 / DragonSwap V3 (`0.01%`, `0.05%`, `0.30%`, `1.00%`), **Aerodrome** (Base Volatile & Stable), **Camelot V2** (Arbitrum), SushiSwap V2, BaseSwap V2, and DragonSwap V2 across **1-hop and 2-hop hub routes** (`WETH`/`WKAIA`/`USDC`/`USDT`) with automatic 60/40 cross-venue split optimization.
 - **Live Solana Aggregation:** Multi-DEX SVM routing across Raydium, Orca Whirlpools, Meteora, and Phoenix (Jupiter v1) with classic SPL + Token-2022 balance support.
 - **Executable Calldata & Smart Allowance Checks:** Builds ready-to-sign `ZipZapRouter.swap(...)` calldata (only requesting ERC-20 `approve` when on-chain allowance is insufficient) and serialized Solana `VersionedTransaction`s.
 - **Pre-Flight Simulation & Settlement Decoding:** Dry-run swaps via `eth_call` / `simulateTransaction` and decode `SwapExecuted` logs (actual user output, fee charged, surplus captured).

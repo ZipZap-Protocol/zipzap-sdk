@@ -5,6 +5,19 @@ export interface ChainDexConfig {
   v3Style: "swapRouterV1" | "swapRouter02";
   v3DexName: string;
   v2DexName: string;
+  /** Optional Aerodrome (Solidly/Velodrome v2 style) router + factory */
+  aerodrome?: {
+    router: `0x${string}`;
+    factory: `0x${string}`;
+    dexName: string;
+  };
+  /** Optional Camelot V2 router (uses referrer param in swap) */
+  camelotV2?: {
+    router: `0x${string}`;
+    dexName: string;
+  };
+  /** Intermediate hub tokens for 2-hop multi-hop routing */
+  hubTokens: `0x${string}`[];
 }
 
 export interface ChainConfig {
@@ -44,6 +57,10 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
       v3Style: "swapRouterV1",
       v3DexName: "DragonSwap V3",
       v2DexName: "DragonSwap V2",
+      hubTokens: [
+        "0x19Aac5f612f524B754CA7e7c41cbFa2E981A4432", // WKAIA
+        "0x5C13E303a62Fc5DEdf5B52D66873f2E59fEdADC2", // USDT
+      ],
     },
   },
   8453: {
@@ -63,6 +80,15 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
       v3Style: "swapRouter02",
       v3DexName: "Uniswap V3 (Base)",
       v2DexName: "BaseSwap V2",
+      aerodrome: {
+        router: "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43",
+        factory: "0x420DD381b31aEf6683db6B902084cB0FFECe40Da",
+        dexName: "Aerodrome",
+      },
+      hubTokens: [
+        "0x4200000000000000000000000000000000000006", // WETH
+        "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // USDC
+      ],
     },
   },
   42161: {
@@ -82,6 +108,15 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
       v3Style: "swapRouter02",
       v3DexName: "Uniswap V3 (Arbitrum)",
       v2DexName: "SushiSwap V2",
+      camelotV2: {
+        router: "0xc873fEcbd354f5A56E00E710B90EF4201db2448d",
+        dexName: "Camelot V2",
+      },
+      hubTokens: [
+        "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", // WETH
+        "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", // USDC
+        "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", // USDT
+      ],
     },
   },
   101: {
@@ -179,6 +214,21 @@ export const QUOTER_V2_ABI = [
       { name: "gasEstimate", type: "uint256" },
     ],
   },
+  {
+    type: "function",
+    name: "quoteExactInput",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "path", type: "bytes" },
+      { name: "amountIn", type: "uint256" },
+    ],
+    outputs: [
+      { name: "amountOut", type: "uint256" },
+      { name: "sqrtPriceX96AfterList", type: "uint160[]" },
+      { name: "initializedTicksCrossedList", type: "uint32[]" },
+      { name: "gasEstimate", type: "uint256" },
+    ],
+  },
 ] as const;
 
 export const V2_ROUTER_ABI = [
@@ -200,6 +250,77 @@ export const V2_ROUTER_ABI = [
       { name: "amountIn", type: "uint256" },
       { name: "amountOutMin", type: "uint256" },
       { name: "path", type: "address[]" },
+      { name: "to", type: "address" },
+      { name: "deadline", type: "uint256" },
+    ],
+    outputs: [{ name: "amounts", type: "uint256[]" }],
+  },
+] as const;
+
+export const CAMELOT_V2_ROUTER_ABI = [
+  {
+    type: "function",
+    name: "getAmountsOut",
+    stateMutability: "view",
+    inputs: [
+      { name: "amountIn", type: "uint256" },
+      { name: "path", type: "address[]" },
+    ],
+    outputs: [{ name: "amounts", type: "uint256[]" }],
+  },
+  {
+    type: "function",
+    name: "swapExactTokensForTokensSupportingFeeOnTransferTokens",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "amountIn", type: "uint256" },
+      { name: "amountOutMin", type: "uint256" },
+      { name: "path", type: "address[]" },
+      { name: "to", type: "address" },
+      { name: "referrer", type: "address" },
+      { name: "deadline", type: "uint256" },
+    ],
+    outputs: [],
+  },
+] as const;
+
+export const AERODROME_ROUTER_ABI = [
+  {
+    type: "function",
+    name: "getAmountsOut",
+    stateMutability: "view",
+    inputs: [
+      { name: "amountIn", type: "uint256" },
+      {
+        name: "routes",
+        type: "tuple[]",
+        components: [
+          { name: "from", type: "address" },
+          { name: "to", type: "address" },
+          { name: "stable", type: "bool" },
+          { name: "factory", type: "address" },
+        ],
+      },
+    ],
+    outputs: [{ name: "amounts", type: "uint256[]" }],
+  },
+  {
+    type: "function",
+    name: "swapExactTokensForTokens",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "amountIn", type: "uint256" },
+      { name: "amountOutMin", type: "uint256" },
+      {
+        name: "routes",
+        type: "tuple[]",
+        components: [
+          { name: "from", type: "address" },
+          { name: "to", type: "address" },
+          { name: "stable", type: "bool" },
+          { name: "factory", type: "address" },
+        ],
+      },
       { name: "to", type: "address" },
       { name: "deadline", type: "uint256" },
     ],
@@ -230,6 +351,25 @@ export const V3_ROUTER_V1_ABI = [
     ],
     outputs: [{ name: "amountOut", type: "uint256" }],
   },
+  {
+    type: "function",
+    name: "exactInput",
+    stateMutability: "payable",
+    inputs: [
+      {
+        type: "tuple",
+        name: "params",
+        components: [
+          { name: "path", type: "bytes" },
+          { name: "recipient", type: "address" },
+          { name: "deadline", type: "uint256" },
+          { name: "amountIn", type: "uint256" },
+          { name: "amountOutMinimum", type: "uint256" },
+        ],
+      },
+    ],
+    outputs: [{ name: "amountOut", type: "uint256" }],
+  },
 ] as const;
 
 export const SWAPROUTER02_ABI = [
@@ -249,6 +389,24 @@ export const SWAPROUTER02_ABI = [
           { name: "amountIn", type: "uint256" },
           { name: "amountOutMinimum", type: "uint256" },
           { name: "sqrtPriceLimitX96", type: "uint160" },
+        ],
+      },
+    ],
+    outputs: [{ name: "amountOut", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "exactInput",
+    stateMutability: "payable",
+    inputs: [
+      {
+        type: "tuple",
+        name: "params",
+        components: [
+          { name: "path", type: "bytes" },
+          { name: "recipient", type: "address" },
+          { name: "amountIn", type: "uint256" },
+          { name: "amountOutMinimum", type: "uint256" },
         ],
       },
     ],
