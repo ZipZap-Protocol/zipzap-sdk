@@ -1,0 +1,61 @@
+{
+  "name": "@zipzap-protocol/sdk",
+  "version": "1.0.0",
+  "description": "Official TypeScript SDK for ZipZap Multi-Chain DEX Aggregator across Kaia, Base, Arbitrum, and Solana",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsup src/index.ts --format esm,cjs --dts --clean",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "keywords": [
+    "zipzap",
+    "dex",
+    "aggregator",
+    "sdk",
+    "defi",
+    "kaia",
+    "base",
+    "arbitrum",
+    "solana",
+    "swap",
+    "viem"
+  ],
+  "author": "ZipZap Protocol",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZipZap-Protocol/zipzap-sdk.git"
+  },
+  "homepage": "https://github.com/ZipZap-Protocol/zipzap-sdk",
+  "dependencies": {
+    "@solana/web3.js": "^1.95.8",
+    "viem": "^2.21.54"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.10",
+    "tsup": "^8.3.5",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  }
+}
