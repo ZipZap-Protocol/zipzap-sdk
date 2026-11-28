@@ -26,11 +26,35 @@ export interface CamelotVenueConfig {
   router: `0x${string}`;
 }
 
+export interface V4VenueConfig {
+  id: string;
+  name: string;
+  poolManager: `0x${string}`;
+  quoter: `0x${string}`;
+  universalRouter: `0x${string}`;
+}
+
+export interface V3FactoryVenueConfig {
+  id: string;
+  name: string;
+  factory: `0x${string}`;
+  feeTiers?: readonly number[];
+}
+
+export interface KlayswapV2VenueConfig {
+  id: string;
+  name: string;
+  factory: `0x${string}`;
+}
+
 export interface ChainDexConfig {
+  v4Venues?: V4VenueConfig[];
   v3Venues: V3VenueConfig[];
+  v3FactoryVenues?: V3FactoryVenueConfig[];
   v2Venues: V2VenueConfig[];
   solidlyVenues?: SolidlyVenueConfig[];
   camelotVenues?: CamelotVenueConfig[];
+  klayswapV2Venues?: KlayswapV2VenueConfig[];
   /** Intermediate hub tokens for 2-hop multi-hop routing */
   hubTokens: `0x${string}`[];
 }
@@ -76,11 +100,26 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
           style: "swapRouterV1",
         },
       ],
+      v3FactoryVenues: [
+        {
+          id: "klayswap-v3",
+          name: "KLAYswap V3",
+          factory: "0x0Af25138860689F967f142F4B06c29AfC84AE910",
+          feeTiers: [100, 500, 3000, 10000],
+        },
+      ],
       v2Venues: [
         {
           id: "dragonswap-v2",
           name: "DragonSwap V2",
           router: "0x8203cBc504CE43c3Cad07Be0e057f25B1d4DB578",
+        },
+      ],
+      klayswapV2Venues: [
+        {
+          id: "klayswap-v2",
+          name: "KLAYswap V2",
+          factory: "0xc6a2ad8cc6e4a7e08fc37cc5954be07d499e7654",
         },
       ],
       hubTokens: [
@@ -102,6 +141,15 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
     rpcUrl: "https://mainnet.base.org",
     explorerUrl: "https://basescan.org",
     dex: {
+      v4Venues: [
+        {
+          id: "uniswap-v4",
+          name: "Uniswap V4 (Base)",
+          poolManager: "0x498581fF718922c3f8e6A244956aF099B2652b2b",
+          quoter: "0x0d5e0f971ed27fbff6c2837bf31316121532048d",
+          universalRouter: "0x6ff5693b99212da76ad316178a184ab56d299b43",
+        },
+      ],
       v3Venues: [
         {
           id: "uniswap-v3",
@@ -158,6 +206,15 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
     rpcUrl: "https://arb1.arbitrum.io/rpc",
     explorerUrl: "https://arbiscan.io",
     dex: {
+      v4Venues: [
+        {
+          id: "uniswap-v4",
+          name: "Uniswap V4 (Arbitrum)",
+          poolManager: "0x360e68faccca8ca495c1b759fd9eee466db9fb32",
+          quoter: "0x8928074CA1b241D8Ec02815881c1Af11E8bC5219",
+          universalRouter: "0xa51afafe0263b40edaef0df8781ea9aa03e381a3",
+        },
+      ],
       v3Venues: [
         {
           id: "uniswap-v3",
@@ -212,6 +269,15 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
     rpcUrl: "https://ethereum-rpc.publicnode.com",
     explorerUrl: "https://etherscan.io",
     dex: {
+      v4Venues: [
+        {
+          id: "uniswap-v4",
+          name: "Uniswap V4",
+          poolManager: "0x000000000004444c5dc75cB358380D2e3dE08A90",
+          quoter: "0x52f0e24d1c21c8a0cb1e5a5dd6198556bd9e1203",
+          universalRouter: "0x66a9893cc07d91d95644aedd05d03f95e1dba8af",
+        },
+      ],
       v3Venues: [
         {
           id: "uniswap-v3",
@@ -259,6 +325,15 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
     rpcUrl: "https://bsc-rpc.publicnode.com",
     explorerUrl: "https://bscscan.com",
     dex: {
+      v4Venues: [
+        {
+          id: "uniswap-v4",
+          name: "Uniswap V4 (BSC)",
+          poolManager: "0x28e2Ea090877bF75740558f6BFB36A5ffeE9e9dF",
+          quoter: "0x9f75dd27d6664c475b90e105573e550ff69437b0",
+          universalRouter: "0x1906c1d672b88cd1b9ac7593301ca990f94eae07",
+        },
+      ],
       v3Venues: [
         {
           id: "pancakeswap-v3",
@@ -306,6 +381,15 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
     rpcUrl: "https://polygon-bor-rpc.publicnode.com",
     explorerUrl: "https://polygonscan.com",
     dex: {
+      v4Venues: [
+        {
+          id: "uniswap-v4",
+          name: "Uniswap V4 (Polygon)",
+          poolManager: "0x67366782805870060151383F4BbFF9daB53e5cD6",
+          quoter: "0xb3d5c3dfc3a7aebff71895a7191796bffc2c81b9",
+          universalRouter: "0x1095692a6237d83c6a72f3f5efedb9a670c49223",
+        },
+      ],
       v3Venues: [
         {
           id: "uniswap-v3",
@@ -350,6 +434,15 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
     rpcUrl: "https://optimism-rpc.publicnode.com",
     explorerUrl: "https://optimistic.etherscan.io",
     dex: {
+      v4Venues: [
+        {
+          id: "uniswap-v4",
+          name: "Uniswap V4 (Optimism)",
+          poolManager: "0x9a13f98cb987694c9f086b1f5eb990eea8264ec3",
+          quoter: "0x1f3131a13296fb91c90870043742c3cdbff1a8d7",
+          universalRouter: "0x851116d9223fabed8e56c0e6b8ad0c31d98b3507",
+        },
+      ],
       v3Venues: [
         {
           id: "uniswap-v3",
@@ -718,5 +811,126 @@ export const ERC20_ABI = [
       { name: "amount", type: "uint256" },
     ],
     outputs: [{ name: "", type: "bool" }],
+  },
+] as const;
+
+export const V4_QUOTER_ABI = [
+  {
+    type: "function",
+    name: "quoteExactInputSingle",
+    stateMutability: "nonpayable",
+    inputs: [
+      {
+        name: "params",
+        type: "tuple",
+        components: [
+          {
+            name: "poolKey",
+            type: "tuple",
+            components: [
+              { name: "currency0", type: "address" },
+              { name: "currency1", type: "address" },
+              { name: "fee", type: "uint24" },
+              { name: "tickSpacing", type: "int24" },
+              { name: "hooks", type: "address" },
+            ],
+          },
+          { name: "zeroForOne", type: "bool" },
+          { name: "exactAmount", type: "uint128" },
+          { name: "hookData", type: "bytes" },
+        ],
+      },
+    ],
+    outputs: [
+      { name: "amountOut", type: "uint256" },
+      { name: "gasEstimate", type: "uint256" },
+    ],
+  },
+] as const;
+
+export const UNIVERSAL_ROUTER_ABI = [
+  {
+    type: "function",
+    name: "execute",
+    stateMutability: "payable",
+    inputs: [
+      { name: "commands", type: "bytes" },
+      { name: "inputs", type: "bytes[]" },
+      { name: "deadline", type: "uint256" },
+    ],
+    outputs: [],
+  },
+] as const;
+
+export const V3_FACTORY_ABI = [
+  {
+    type: "function",
+    name: "getPool",
+    stateMutability: "view",
+    inputs: [
+      { name: "tokenA", type: "address" },
+      { name: "tokenB", type: "address" },
+      { name: "fee", type: "uint24" },
+    ],
+    outputs: [{ name: "pool", type: "address" }],
+  },
+] as const;
+
+export const V3_POOL_STATE_ABI = [
+  { type: "function", name: "token0", stateMutability: "view", inputs: [], outputs: [{ name: "", type: "address" }] },
+  { type: "function", name: "liquidity", stateMutability: "view", inputs: [], outputs: [{ name: "", type: "uint128" }] },
+  {
+    type: "function",
+    name: "slot0",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [
+      { name: "sqrtPriceX96", type: "uint160" },
+      { name: "tick", type: "int24" },
+      { name: "observationIndex", type: "uint16" },
+      { name: "observationCardinality", type: "uint16" },
+      { name: "observationCardinalityNext", type: "uint16" },
+      { name: "feeProtocol", type: "uint8" },
+      { name: "unlocked", type: "bool" },
+    ],
+  },
+] as const;
+
+export const KLAYSWAP_V2_FACTORY_ABI = [
+  {
+    type: "function",
+    name: "tokenToPool",
+    stateMutability: "view",
+    inputs: [
+      { name: "tokenA", type: "address" },
+      { name: "tokenB", type: "address" },
+    ],
+    outputs: [{ name: "pool", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "exchangeKctPos",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "tokenA", type: "address" },
+      { name: "amountA", type: "uint256" },
+      { name: "tokenB", type: "address" },
+      { name: "amountB", type: "uint256" },
+      { name: "path", type: "address[]" },
+    ],
+    outputs: [],
+  },
+] as const;
+
+export const KLAYSWAP_V2_POOL_ABI = [
+  {
+    type: "function",
+    name: "estimatePos",
+    stateMutability: "view",
+    inputs: [
+      { name: "token", type: "address" },
+      { name: "amount", type: "uint256" },
+    ],
+    outputs: [{ name: "amountOut", type: "uint256" }],
   },
 ] as const;

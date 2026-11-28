@@ -1,6 +1,7 @@
 import {
   createPublicClient,
   decodeEventLog,
+  encodeAbiParameters,
   encodeFunctionData,
   encodePacked,
   formatEther,
@@ -17,11 +18,17 @@ import {
   CAMELOT_V2_ROUTER_ABI,
   ChainConfig,
   ERC20_ABI,
+  KLAYSWAP_V2_FACTORY_ABI,
+  KLAYSWAP_V2_POOL_ABI,
   QUOTER_V2_ABI,
   SUPPORTED_CHAINS,
   SWAPROUTER02_ABI,
+  UNIVERSAL_ROUTER_ABI,
   V2_ROUTER_ABI,
+  V3_FACTORY_ABI,
+  V3_POOL_STATE_ABI,
   V3_ROUTER_V1_ABI,
+  V4_QUOTER_ABI,
   ZERO_ADDRESS,
   ZIPZAP_ROUTER_ABI,
 } from "./constants/contracts.js";
@@ -418,6 +425,109 @@ export class ZipZapClient {
 
     const quoteTasks: Array<Promise<EvmCandidate | null>> = [];
 
+    // 0. Direct Uniswap V4 (Singleton PoolManager + V4Quoter + UniversalRouter)
+    const v4Tiers: Array<[number, number]> = [
+      [100, 1],
+      [500, 10],
+      [3000, 60],
+      [10000, 200],
+    ];
+    for (const v4 of dex.v4Venues || []) {
+      // Uniswap V4 natively uses address(0) for native gas currency (ETH/POL/BNB)
+      const v4In = (isNativeIn ? ZERO_ADDRESS : poolTokenIn) as `0x${string}`;
+      const v4Out = (isNativeOut ? ZERO_ADDRESS : poolTokenOut) as `0x${string}`;
+      const [currency0, currency1] =
+        v4In.toLowerCase() < v4Out.toLowerCase() ? [v4In, v4Out] : [v4Out, v4In];
+      const zeroForOne = v4In.toLowerCase() === currency0.toLowerCase();
+
+      for (const [fee, tickSpacing] of v4Tiers) {
+        const poolKey = { currency0, currency1, fee, tickSpacing, hooks: ZERO_ADDRESS };
+        const qFn = async (amt: bigint): Promise<bigint | null> => {
+          try {
+            if (amt > (1n << 128n) - 1n) return null;
+            const res = await client.readContract({
+              address: v4.quoter,
+              abi: V4_QUOTER_ABI,
+              functionName: "quoteExactInputSingle",
+              args: [{ poolKey, zeroForOne, exactAmount: amt, hookData: "0x" }],
+            });
+            const out = (res as readonly [bigint, bigint])[0];
+            return out > 0n ? out : null;
+          } catch {
+            return null;
+          }
+        };
+        quoteTasks.push(
+          qFn(atomicAmountIn).then((out) =>
+            out
+              ? {
+                  dex: `${v4.name} (${fee / 10000}%)`,
+                  venue: v4.id,
+                  hops: 1,
+                  feeTier: fee,
+                  path: [v4In, v4Out],
+                  amountOut: out,
+                  requote: qFn,
+                  encodeStep: (amt, deadline) => {
+                    // Encode UniversalRouter V4_SWAP (command 0x10) with actions:
+                    // SWAP_EXACT_IN_SINGLE (0x06) + SETTLE_ALL (0x0c) + TAKE_ALL (0x0f)
+                    const actions = "0x060c0f" as `0x${string}`;
+                    const swapParam = encodeAbiParameters(
+                      [
+                        {
+                          type: "tuple",
+                          components: [
+                            {
+                              name: "poolKey",
+                              type: "tuple",
+                              components: [
+                                { name: "currency0", type: "address" },
+                                { name: "currency1", type: "address" },
+                                { name: "fee", type: "uint24" },
+                                { name: "tickSpacing", type: "int24" },
+                                { name: "hooks", type: "address" },
+                              ],
+                            },
+                            { name: "zeroForOne", type: "bool" },
+                            { name: "amountIn", type: "uint128" },
+                            { name: "amountOutMinimum", type: "uint128" },
+                            { name: "hookData", type: "bytes" },
+                          ],
+                        },
+                      ],
+                      [{ poolKey, zeroForOne, amountIn: amt, amountOutMinimum: 0n, hookData: "0x" }]
+                    );
+                    const settleParam = encodeAbiParameters(
+                      [{ type: "address" }, { type: "uint256" }],
+                      [v4In, amt]
+                    );
+                    const takeParam = encodeAbiParameters(
+                      [{ type: "address" }, { type: "uint256" }],
+                      [v4Out, 0n]
+                    );
+                    const v4SwapInput = encodeAbiParameters(
+                      [{ type: "bytes" }, { type: "bytes[]" }],
+                      [actions, [swapParam, settleParam, takeParam]]
+                    );
+                    return {
+                      protocol: 2,
+                      pool: v4.universalRouter,
+                      tokenIn: v4In,
+                      tokenOut: v4Out,
+                      data: encodeFunctionData({
+                        abi: UNIVERSAL_ROUTER_ABI,
+                        functionName: "execute",
+                        args: ["0x10", [v4SwapInput], deadline],
+                      }),
+                    };
+                  },
+                }
+              : null
+          )
+        );
+      }
+    }
+
     // 1. Direct V3 across all configured V3 venues (Uniswap V3, PancakeSwap V3, DragonSwap V3, etc.)
     for (const v3 of dex.v3Venues) {
       const tiers = v3.feeTiers || V3_FEE_TIERS;
@@ -566,6 +676,140 @@ export class ZipZapClient {
               }
             : null
         )
+      );
+    }
+
+    // 4b. Direct V3 Factory Venues (e.g., KLAYswap V3 on Kaia — direct pool quote & native ProtocolType.V3 execution)
+    for (const v3f of dex.v3FactoryVenues || []) {
+      const tiers = v3f.feeTiers || V3_FEE_TIERS;
+      for (const fee of tiers) {
+        quoteTasks.push(
+          (async (): Promise<EvmCandidate | null> => {
+            try {
+              const poolAddr = (await client.readContract({
+                address: v3f.factory,
+                abi: V3_FACTORY_ABI,
+                functionName: "getPool",
+                args: [poolTokenIn, poolTokenOut, fee],
+              })) as `0x${string}`;
+              if (!poolAddr || poolAddr.toLowerCase() === ZERO_ADDRESS) return null;
+
+              const [token0, liquidity, slot0] = await Promise.all([
+                client.readContract({ address: poolAddr, abi: V3_POOL_STATE_ABI, functionName: "token0" }) as Promise<`0x${string}`>,
+                client.readContract({ address: poolAddr, abi: V3_POOL_STATE_ABI, functionName: "liquidity" }) as Promise<bigint>,
+                client.readContract({ address: poolAddr, abi: V3_POOL_STATE_ABI, functionName: "slot0" }) as Promise<readonly [bigint, ...any[]]>,
+              ]);
+
+              const sqrtPriceX96 = slot0[0];
+              if (!liquidity || liquidity <= 0n || !sqrtPriceX96 || sqrtPriceX96 <= 0n) return null;
+
+              const zeroForOne = poolTokenIn.toLowerCase() === token0.toLowerCase();
+              const Q96 = 1n << 96n;
+
+              // Concentrated liquidity single-tick math with fee deduction
+              const quotePool = (amt: bigint): bigint | null => {
+                const amtAfterFee = (amt * BigInt(1_000_000 - fee)) / 1_000_000n;
+                if (amtAfterFee <= 0n) return null;
+                if (zeroForOne) {
+                  // delta(1/sqrtP) = amtAfterFee / L -> nextSqrtP = (L * Q96 * sqrtP) / (L * Q96 + amtAfterFee * sqrtP)
+                  const denom = liquidity * Q96 + amtAfterFee * sqrtPriceX96;
+                  if (denom <= 0n) return null;
+                  const nextSqrtP = (liquidity * Q96 * sqrtPriceX96) / denom;
+                  if (nextSqrtP >= sqrtPriceX96) return null;
+                  const out = (liquidity * (sqrtPriceX96 - nextSqrtP)) / Q96;
+                  return out > 0n ? out : null;
+                } else {
+                  // delta(sqrtP) = (amtAfterFee * Q96) / L -> out = L * (nextSqrtP - sqrtP) * Q96 / (nextSqrtP * sqrtP)
+                  const deltaSqrtP = (amtAfterFee * Q96) / liquidity;
+                  const nextSqrtP = sqrtPriceX96 + deltaSqrtP;
+                  if (nextSqrtP <= sqrtPriceX96) return null;
+                  const out = (liquidity * Q96 * (nextSqrtP - sqrtPriceX96)) / (nextSqrtP * sqrtPriceX96);
+                  return out > 0n ? out : null;
+                }
+              };
+
+              const out = quotePool(atomicAmountIn);
+              if (!out) return null;
+
+              return {
+                dex: `${v3f.name} (${fee / 10000}%)`,
+                venue: v3f.id,
+                hops: 1,
+                feeTier: fee,
+                path: [poolTokenIn, poolTokenOut],
+                amountOut: out,
+                requote: async (amt) => quotePool(amt),
+                encodeStep: () => ({
+                  protocol: 1, // Native ZipZapRouter ProtocolType.V3 (direct pool swap!)
+                  pool: poolAddr,
+                  tokenIn: poolTokenIn,
+                  tokenOut: poolTokenOut,
+                  data: "0x" as `0x${string}`,
+                }),
+              };
+            } catch {
+              return null;
+            }
+          })()
+        );
+      }
+    }
+
+    // 4c. Direct KLAYswap V2 Venues (Kaia classic factory tokenToPool + estimatePos)
+    for (const klay of dex.klayswapV2Venues || []) {
+      quoteTasks.push(
+        (async (): Promise<EvmCandidate | null> => {
+          try {
+            const klayIn = (isNativeIn ? ZERO_ADDRESS : poolTokenIn) as `0x${string}`;
+            const klayOut = (isNativeOut ? ZERO_ADDRESS : poolTokenOut) as `0x${string}`;
+            const poolAddr = (await client.readContract({
+              address: klay.factory,
+              abi: KLAYSWAP_V2_FACTORY_ABI,
+              functionName: "tokenToPool",
+              args: [klayIn, klayOut],
+            })) as `0x${string}`;
+            if (!poolAddr || poolAddr.toLowerCase() === ZERO_ADDRESS) return null;
+
+            const qFn = async (amt: bigint): Promise<bigint | null> => {
+              try {
+                const est = (await client.readContract({
+                  address: poolAddr,
+                  abi: KLAYSWAP_V2_POOL_ABI,
+                  functionName: "estimatePos",
+                  args: [klayIn, amt],
+                })) as bigint;
+                return est > 0n ? est : null;
+              } catch {
+                return null;
+              }
+            };
+
+            const out = await qFn(atomicAmountIn);
+            if (!out) return null;
+
+            return {
+              dex: klay.name,
+              venue: klay.id,
+              hops: 1,
+              path: [klayIn, klayOut],
+              amountOut: out,
+              requote: qFn,
+              encodeStep: (amt) => ({
+                protocol: 2,
+                pool: klay.factory,
+                tokenIn: poolTokenIn,
+                tokenOut: poolTokenOut,
+                data: encodeFunctionData({
+                  abi: KLAYSWAP_V2_FACTORY_ABI,
+                  functionName: "exchangeKctPos",
+                  args: [poolTokenIn, amt, poolTokenOut, 1n, []],
+                }),
+              }),
+            };
+          } catch {
+            return null;
+          }
+        })()
       );
     }
 
