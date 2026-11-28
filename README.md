@@ -14,7 +14,8 @@
 - **Live Solana Aggregation:** Multi-DEX SVM routing across Raydium, Orca Whirlpools, Meteora, and Phoenix (Jupiter v1) with classic SPL + Token-2022 balance support.
 - **Executable Calldata & Smart Allowance Checks:** Builds ready-to-sign `ZipZapRouter.swap(...)` calldata (only requesting ERC-20 `approve` when on-chain allowance is insufficient) and serialized Solana `VersionedTransaction`s.
 - **Pre-Flight Simulation & Settlement Decoding:** Dry-run swaps via `eth_call` / `simulateTransaction` and decode `SwapExecuted` logs (actual user output, fee charged, surplus captured).
-- **0.00% Upfront Protocol Fee:** Surplus-capture fee model across Kaia (`8217`), Base (`8453`), Arbitrum (`42161`), and Solana (`101`).
+- **4-Bridge Cross-Chain Meta-Aggregator with Live ETAs:** Queries **Across Direct**, **Relay**, **deBridge DLN**, and **LI.FI** (Layerswap, Stargate V2, Mayan Swift) in parallel — supporting 2-way Kaia bridging, EVM <-> EVM, and EVM <-> Solana with `best_return` vs. `fastest` selection and live fill-time estimates (`estimatedDurationSeconds` / `estimatedDurationText`).
+- **0.00% Upfront Protocol Fee:** Surplus-capture fee model across Kaia (`8217`), Base (`8453`), Arbitrum (`42161`), Ethereum (`1`), BSC (`56`), Polygon (`137`), OP Mainnet (`10`), and Solana (`101`).
 
 ---
 

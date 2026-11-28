@@ -76,6 +76,18 @@ export interface SimulateSwapParams {
   serializedSolanaTx?: string;
 }
 
+export interface BridgeCandidate {
+  aggregator: "Across" | "Relay" | "deBridge DLN" | "LI.FI";
+  bridgeProvider: string;
+  estimatedOutput: string;
+  formattedEstimatedOutput: string;
+  minOutputAmount: string;
+  estimatedDurationSeconds: number;
+  estimatedDurationText: string;
+  approvalAddress?: string;
+  transactionRequest?: any;
+}
+
 export interface CrossChainQuoteParams {
   sourceChainId: number;
   destinationChainId: number;
@@ -83,6 +95,10 @@ export interface CrossChainQuoteParams {
   tokenOut: string;
   amountIn: string;
   fromAddress?: string;
+  /** Optional destination address (required for EVM <-> Solana swaps if different from fromAddress) */
+  toAddress?: string;
+  /** Sort winner by highest output ("best_return", default) or shortest fill time ("fastest") */
+  priority?: "best_return" | "fastest";
 }
 
 const V3_FEE_TIERS = [100, 500, 3000, 10000] as const;
@@ -1457,36 +1473,249 @@ export class ZipZapClient {
     const toDecimals = tokenOutInfo?.decimals ?? (dstChain.vm === "solana" ? 9 : 18);
     const rawAmount = parseAtomicAmount(params.amountIn, fromDecimals);
 
-    const query = new URLSearchParams({
-      fromChain: String(params.sourceChainId),
-      toChain: String(params.destinationChainId),
-      fromToken,
-      toToken,
-      fromAmount: rawAmount,
-      fromAddress: params.fromAddress || "0x6Bc5569f6cfa6c6F947B72a39818f8CE5900158F",
-    });
+    const defaultEvmAddr = "0x6Bc5569f6cfa6c6F947B72a39818f8CE5900158F";
+    const defaultSolAddr = "2QRMVxEMSCuLTgpbWtdrHDZAZ59eWFifErGDPuSsXydt";
+    const fromAddress = params.fromAddress || (srcChain.vm === "solana" ? defaultSolAddr : defaultEvmAddr);
+    const toAddress =
+      params.toAddress ||
+      (dstChain.vm === srcChain.vm ? fromAddress : dstChain.vm === "solana" ? defaultSolAddr : defaultEvmAddr);
 
-    const res = await fetch(`https://li.quest/v1/quote?${query.toString()}`);
-    const data: any = await res.json();
-    if (!res.ok || !data?.estimate) {
-      throw new Error(`No cross-chain route found: ${data?.message || res.statusText}`);
+    const formatDuration = (sec: number): string => {
+      const s = Math.max(1, Math.round(sec));
+      if (s < 60) return `~${s}s`;
+      const mins = Math.floor(s / 60);
+      const rem = s % 60;
+      return rem > 0 ? `~${mins}m ${rem}s` : `~${mins}m`;
+    };
+
+    const SOL_NATIVE_MINT = "So11111111111111111111111111111111111111112";
+    const SOL_SYSTEM_ADDR = "11111111111111111111111111111111";
+
+    const fetchWithTimeout = async (url: string, init?: RequestInit, ms = 9000) => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), ms);
+      try {
+        return await fetch(url, { ...init, signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    // 1. LI.FI (Layerswap, Stargate V2, Mayan Swift, Across, Squid — covers Kaia 2-way, Solana, & all EVM)
+    const lifiTask = (async (): Promise<BridgeCandidate | null> => {
+      try {
+        const lifiFromChain = params.sourceChainId === 101 ? "1151111081099710" : String(params.sourceChainId);
+        const lifiToChain = params.destinationChainId === 101 ? "1151111081099710" : String(params.destinationChainId);
+        const lifiFromToken =
+          params.sourceChainId === 101 && fromToken === SOL_NATIVE_MINT ? SOL_SYSTEM_ADDR : fromToken;
+        const lifiToToken =
+          params.destinationChainId === 101 && toToken === SOL_NATIVE_MINT ? SOL_SYSTEM_ADDR : toToken;
+
+        const query = new URLSearchParams({
+          fromChain: lifiFromChain,
+          toChain: lifiToChain,
+          fromToken: lifiFromToken,
+          toToken: lifiToToken,
+          fromAmount: rawAmount,
+          fromAddress,
+          toAddress,
+        });
+        const res = await fetchWithTimeout(`https://li.quest/v1/quote?${query.toString()}`);
+        const data: any = await res.json();
+        if (!res.ok || !data?.estimate?.toAmount) return null;
+        const toAmount = String(data.estimate.toAmount);
+        if (BigInt(toAmount) <= 0n) return null;
+        const durationSec = Number(data.estimate.executionDuration || 30);
+        return {
+          aggregator: "LI.FI",
+          bridgeProvider: data.toolDetails?.name || data.tool || "LI.FI",
+          estimatedOutput: toAmount,
+          formattedEstimatedOutput: formatUnits(BigInt(toAmount), toDecimals),
+          minOutputAmount: String(data.estimate.toAmountMin || toAmount),
+          estimatedDurationSeconds: durationSec,
+          estimatedDurationText: formatDuration(durationSec),
+          approvalAddress: data.estimate.approvalAddress,
+          transactionRequest: data.transactionRequest || null,
+        };
+      } catch {
+        return null;
+      }
+    })();
+
+    // 2. Relay (1-second intent fills across EVM <-> EVM and EVM <-> Solana)
+    const relayTask = (async (): Promise<BridgeCandidate | null> => {
+      try {
+        const relayFromChain = params.sourceChainId === 101 ? 792703809 : params.sourceChainId;
+        const relayToChain = params.destinationChainId === 101 ? 792703809 : params.destinationChainId;
+        const relayFromToken =
+          params.sourceChainId === 101 && fromToken === SOL_NATIVE_MINT ? SOL_SYSTEM_ADDR : fromToken;
+        const relayToToken =
+          params.destinationChainId === 101 && toToken === SOL_NATIVE_MINT ? SOL_SYSTEM_ADDR : toToken;
+
+        const res = await fetchWithTimeout("https://api.relay.link/quote", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            user: fromAddress,
+            recipient: toAddress,
+            originChainId: relayFromChain,
+            destinationChainId: relayToChain,
+            originCurrency: relayFromToken,
+            destinationCurrency: relayToToken,
+            amount: rawAmount,
+            tradeType: "EXACT_INPUT",
+          }),
+        });
+        const data: any = await res.json();
+        const outAmt = data?.details?.currencyOut?.amount;
+        if (!res.ok || !outAmt || BigInt(outAmt) <= 0n) return null;
+        const durationSec = Number(data?.details?.timeEstimate || 2);
+        const firstStepTx = data?.steps?.[0]?.items?.[0]?.data || null;
+        return {
+          aggregator: "Relay",
+          bridgeProvider: "Relay Intent Bridge",
+          estimatedOutput: String(outAmt),
+          formattedEstimatedOutput: formatUnits(BigInt(outAmt), toDecimals),
+          minOutputAmount: String(data?.details?.currencyOut?.minimumAmount || outAmt),
+          estimatedDurationSeconds: durationSec,
+          estimatedDurationText: formatDuration(durationSec),
+          transactionRequest: firstStepTx,
+        };
+      } catch {
+        return null;
+      }
+    })();
+
+    // 3. deBridge DLN (fast intent fills across EVM <-> EVM and EVM <-> Solana)
+    const debridgeTask = (async (): Promise<BridgeCandidate | null> => {
+      try {
+        const dlnFromChain = params.sourceChainId === 101 ? "7565164" : String(params.sourceChainId);
+        const dlnToChain = params.destinationChainId === 101 ? "7565164" : String(params.destinationChainId);
+        const dlnFromToken =
+          params.sourceChainId === 101 && fromToken === SOL_NATIVE_MINT ? SOL_SYSTEM_ADDR : fromToken;
+        const dlnToToken =
+          params.destinationChainId === 101 && toToken === SOL_NATIVE_MINT ? SOL_SYSTEM_ADDR : toToken;
+
+        const query = new URLSearchParams({
+          srcChainId: dlnFromChain,
+          srcChainTokenIn: dlnFromToken,
+          srcChainTokenInAmount: rawAmount,
+          dstChainId: dlnToChain,
+          dstChainTokenOut: dlnToToken,
+        });
+        const res = await fetchWithTimeout(`https://dln.debridge.finance/v1.0/dln/order/quote?${query.toString()}`);
+        const data: any = await res.json();
+        const outAmt = data?.estimation?.dstChainTokenOut?.amount;
+        if (!res.ok || !outAmt || BigInt(outAmt) <= 0n) return null;
+        const minAmt = data?.estimation?.dstChainTokenOut?.recommendedAmount || outAmt;
+        const durationSec = Number(data?.order?.approximateFulfillmentDelay || 5);
+        return {
+          aggregator: "deBridge DLN",
+          bridgeProvider: "deBridge DLN",
+          estimatedOutput: String(outAmt),
+          formattedEstimatedOutput: formatUnits(BigInt(outAmt), toDecimals),
+          minOutputAmount: String(minAmt),
+          estimatedDurationSeconds: durationSec,
+          estimatedDurationText: formatDuration(durationSec),
+          transactionRequest: null,
+        };
+      } catch {
+        return null;
+      }
+    })();
+
+    // 4. Across Protocol Direct API (instant intent fills across Ethereum, Base, Arbitrum, Optimism, Polygon, BSC)
+    const acrossTask = (async (): Promise<BridgeCandidate | null> => {
+      try {
+        if (srcChain.vm !== "evm" || dstChain.vm !== "evm") return null;
+        const acrossIn = fromToken === ZERO_ADDRESS ? srcChain.wrappedNative : fromToken;
+        const acrossOut = toToken === ZERO_ADDRESS ? dstChain.wrappedNative : toToken;
+        const query = new URLSearchParams({
+          inputToken: acrossIn,
+          outputToken: acrossOut,
+          originChainId: String(params.sourceChainId),
+          destinationChainId: String(params.destinationChainId),
+          amount: rawAmount,
+        });
+        const res = await fetchWithTimeout(`https://app.across.to/api/suggested-fees?${query.toString()}`);
+        const data: any = await res.json();
+        const outAmt = data?.outputAmount;
+        if (!res.ok || !outAmt || BigInt(outAmt) <= 0n) return null;
+        const durationSec = Number(data?.estimatedFillTimeSec || 2);
+        return {
+          aggregator: "Across",
+          bridgeProvider: "Across Protocol V3",
+          estimatedOutput: String(outAmt),
+          formattedEstimatedOutput: formatUnits(BigInt(outAmt), toDecimals),
+          minOutputAmount: String(outAmt),
+          estimatedDurationSeconds: durationSec,
+          estimatedDurationText: formatDuration(durationSec),
+          approvalAddress: data?.spokePoolAddress,
+          transactionRequest: null,
+        };
+      } catch {
+        return null;
+      }
+    })();
+
+    const candidates = (await Promise.all([lifiTask, relayTask, debridgeTask, acrossTask])).filter(
+      (c): c is BridgeCandidate => c !== null
+    );
+
+    if (candidates.length === 0) {
+      throw new Error(
+        `No cross-chain bridge route found for ${srcChain.name} -> ${dstChain.name} (${tokenInInfo?.symbol || fromToken} -> ${tokenOutInfo?.symbol || toToken})`
+      );
     }
 
-    const toAmount = String(data.estimate.toAmount);
+    const byBestReturn = [...candidates].sort((a, b) => {
+      const diff = BigInt(b.estimatedOutput) - BigInt(a.estimatedOutput);
+      return diff > 0n ? 1 : diff < 0n ? -1 : a.estimatedDurationSeconds - b.estimatedDurationSeconds;
+    });
+
+    const byFastest = [...candidates].sort((a, b) => {
+      if (a.estimatedDurationSeconds !== b.estimatedDurationSeconds) {
+        return a.estimatedDurationSeconds - b.estimatedDurationSeconds;
+      }
+      const diff = BigInt(b.estimatedOutput) - BigInt(a.estimatedOutput);
+      return diff > 0n ? 1 : diff < 0n ? -1 : 0;
+    });
+
+    const priority = params.priority || "best_return";
+    const winner = priority === "fastest" ? byFastest[0] : byBestReturn[0];
+
     return {
       success: true,
+      priority,
       sourceChain: { chainId: srcChain.chainId, name: srcChain.name },
       destinationChain: { chainId: dstChain.chainId, name: dstChain.name },
       tokenIn: { address: fromToken, symbol: tokenInInfo?.symbol || params.tokenIn, decimals: fromDecimals },
       tokenOut: { address: toToken, symbol: tokenOutInfo?.symbol || params.tokenOut, decimals: toDecimals },
       amountIn: rawAmount,
-      estimatedOutput: toAmount,
-      formattedEstimatedOutput: formatUnits(BigInt(toAmount), toDecimals),
-      minOutputAmount: String(data.estimate.toAmountMin || toAmount),
-      bridgeProvider: data.toolDetails?.name || data.tool || "Across / Stargate",
-      estimatedDurationSeconds: data.estimate.executionDuration ?? 30,
-      approvalAddress: data.estimate.approvalAddress,
-      transactionRequest: data.transactionRequest || null,
+      aggregator: winner.aggregator,
+      bridgeProvider: winner.bridgeProvider,
+      estimatedOutput: winner.estimatedOutput,
+      formattedEstimatedOutput: winner.formattedEstimatedOutput,
+      minOutputAmount: winner.minOutputAmount,
+      estimatedDurationSeconds: winner.estimatedDurationSeconds,
+      estimatedDurationText: winner.estimatedDurationText,
+      approvalAddress: winner.approvalAddress,
+      transactionRequest: winner.transactionRequest,
+      bestReturnBridge: {
+        aggregator: byBestReturn[0].aggregator,
+        bridgeProvider: byBestReturn[0].bridgeProvider,
+        formattedEstimatedOutput: byBestReturn[0].formattedEstimatedOutput,
+        estimatedDurationSeconds: byBestReturn[0].estimatedDurationSeconds,
+        estimatedDurationText: byBestReturn[0].estimatedDurationText,
+      },
+      fastestBridge: {
+        aggregator: byFastest[0].aggregator,
+        bridgeProvider: byFastest[0].bridgeProvider,
+        formattedEstimatedOutput: byFastest[0].formattedEstimatedOutput,
+        estimatedDurationSeconds: byFastest[0].estimatedDurationSeconds,
+        estimatedDurationText: byFastest[0].estimatedDurationText,
+      },
+      candidates: byBestReturn,
     };
   }
 }

@@ -4,6 +4,7 @@ export {
   type QuoteParams,
   type BuildSwapTxParams,
   type SimulateSwapParams,
+  type BridgeCandidate,
   type CrossChainQuoteParams,
 } from "./client.js";
 
