@@ -20,6 +20,10 @@ export {
   ERC20_ABI,
   type ChainConfig,
   type ChainDexConfig,
+  type V3VenueConfig,
+  type V2VenueConfig,
+  type SolidlyVenueConfig,
+  type CamelotVenueConfig,
 } from "./constants/contracts.js";
 
 export {

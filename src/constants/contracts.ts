@@ -1,21 +1,36 @@
+export interface V3VenueConfig {
+  id: string;
+  name: string;
+  router: `0x${string}`;
+  quoter: `0x${string}`;
+  style: "swapRouterV1" | "swapRouter02";
+  feeTiers?: readonly number[];
+}
+
+export interface V2VenueConfig {
+  id: string;
+  name: string;
+  router: `0x${string}`;
+}
+
+export interface SolidlyVenueConfig {
+  id: string;
+  name: string;
+  router: `0x${string}`;
+  factory: `0x${string}`;
+}
+
+export interface CamelotVenueConfig {
+  id: string;
+  name: string;
+  router: `0x${string}`;
+}
+
 export interface ChainDexConfig {
-  v3Router: `0x${string}`;
-  v2Router: `0x${string}`;
-  quoterV3: `0x${string}`;
-  v3Style: "swapRouterV1" | "swapRouter02";
-  v3DexName: string;
-  v2DexName: string;
-  /** Optional Aerodrome (Solidly/Velodrome v2 style) router + factory */
-  aerodrome?: {
-    router: `0x${string}`;
-    factory: `0x${string}`;
-    dexName: string;
-  };
-  /** Optional Camelot V2 router (uses referrer param in swap) */
-  camelotV2?: {
-    router: `0x${string}`;
-    dexName: string;
-  };
+  v3Venues: V3VenueConfig[];
+  v2Venues: V2VenueConfig[];
+  solidlyVenues?: SolidlyVenueConfig[];
+  camelotVenues?: CamelotVenueConfig[];
   /** Intermediate hub tokens for 2-hop multi-hop routing */
   hubTokens: `0x${string}`[];
 }
@@ -40,6 +55,7 @@ export interface ChainConfig {
 export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as const;
 
 export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
+  // 1. Kaia Mainnet (Deployed)
   8217: {
     chainId: 8217,
     name: "Kaia Mainnet",
@@ -51,18 +67,30 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
     rpcUrl: "https://public-en.node.kaia.io",
     explorerUrl: "https://kaiascan.io",
     dex: {
-      v3Router: "0xA324880f884036E3d21a09B90269E1aC57c7EC8a",
-      v2Router: "0x8203cBc504CE43c3Cad07Be0e057f25B1d4DB578",
-      quoterV3: "0x673d88960D320909af24db6eE7665aF223fec060",
-      v3Style: "swapRouterV1",
-      v3DexName: "DragonSwap V3",
-      v2DexName: "DragonSwap V2",
+      v3Venues: [
+        {
+          id: "dragonswap-v3",
+          name: "DragonSwap V3",
+          router: "0xA324880f884036E3d21a09B90269E1aC57c7EC8a",
+          quoter: "0x673d88960D320909af24db6eE7665aF223fec060",
+          style: "swapRouterV1",
+        },
+      ],
+      v2Venues: [
+        {
+          id: "dragonswap-v2",
+          name: "DragonSwap V2",
+          router: "0x8203cBc504CE43c3Cad07Be0e057f25B1d4DB578",
+        },
+      ],
       hubTokens: [
         "0x19Aac5f612f524B754CA7e7c41cbFa2E981A4432", // WKAIA
         "0x5C13E303a62Fc5DEdf5B52D66873f2E59fEdADC2", // USDT
       ],
     },
   },
+
+  // 2. Base Mainnet (Deployed)
   8453: {
     chainId: 8453,
     name: "Base Mainnet",
@@ -74,23 +102,51 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
     rpcUrl: "https://mainnet.base.org",
     explorerUrl: "https://basescan.org",
     dex: {
-      v3Router: "0x2626664c2603336E57B271c5C0b26F421741e481",
-      v2Router: "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24",
-      quoterV3: "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a",
-      v3Style: "swapRouter02",
-      v3DexName: "Uniswap V3 (Base)",
-      v2DexName: "BaseSwap V2",
-      aerodrome: {
-        router: "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43",
-        factory: "0x420DD381b31aEf6683db6B902084cB0FFECe40Da",
-        dexName: "Aerodrome",
-      },
+      v3Venues: [
+        {
+          id: "uniswap-v3",
+          name: "Uniswap V3 (Base)",
+          router: "0x2626664c2603336E57B271c5C0b26F421741e481",
+          quoter: "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a",
+          style: "swapRouter02",
+        },
+        {
+          id: "pancakeswap-v3",
+          name: "PancakeSwap V3 (Base)",
+          router: "0x1b81D678ffb9C0263b24A97847620C99d213eB14",
+          quoter: "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
+          style: "swapRouterV1",
+          feeTiers: [100, 500, 2500, 10000],
+        },
+      ],
+      v2Venues: [
+        {
+          id: "uniswap-v2",
+          name: "Uniswap V2 (Base)",
+          router: "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24",
+        },
+        {
+          id: "sushiswap-v2",
+          name: "SushiSwap V2 (Base)",
+          router: "0x6BDED42c6DA8FBf0d2bA55B2fa120C5e0c8D7891",
+        },
+      ],
+      solidlyVenues: [
+        {
+          id: "aerodrome",
+          name: "Aerodrome",
+          router: "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43",
+          factory: "0x420DD381b31aEf6683db6B902084cB0FFECe40Da",
+        },
+      ],
       hubTokens: [
         "0x4200000000000000000000000000000000000006", // WETH
         "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // USDC
       ],
     },
   },
+
+  // 3. Arbitrum One (Deployed)
   42161: {
     chainId: 42161,
     name: "Arbitrum One",
@@ -102,16 +158,42 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
     rpcUrl: "https://arb1.arbitrum.io/rpc",
     explorerUrl: "https://arbiscan.io",
     dex: {
-      v3Router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
-      v2Router: "0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506",
-      quoterV3: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
-      v3Style: "swapRouter02",
-      v3DexName: "Uniswap V3 (Arbitrum)",
-      v2DexName: "SushiSwap V2",
-      camelotV2: {
-        router: "0xc873fEcbd354f5A56E00E710B90EF4201db2448d",
-        dexName: "Camelot V2",
-      },
+      v3Venues: [
+        {
+          id: "uniswap-v3",
+          name: "Uniswap V3 (Arbitrum)",
+          router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+          quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
+          style: "swapRouter02",
+        },
+        {
+          id: "pancakeswap-v3",
+          name: "PancakeSwap V3 (Arbitrum)",
+          router: "0x1b81D678ffb9C0263b24A97847620C99d213eB14",
+          quoter: "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
+          style: "swapRouterV1",
+          feeTiers: [100, 500, 2500, 10000],
+        },
+      ],
+      v2Venues: [
+        {
+          id: "sushiswap-v2",
+          name: "SushiSwap V2 (Arbitrum)",
+          router: "0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506",
+        },
+        {
+          id: "uniswap-v2",
+          name: "Uniswap V2 (Arbitrum)",
+          router: "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24",
+        },
+      ],
+      camelotVenues: [
+        {
+          id: "camelot-v2",
+          name: "Camelot V2",
+          router: "0xc873fEcbd354f5A56E00E710B90EF4201db2448d",
+        },
+      ],
       hubTokens: [
         "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", // WETH
         "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", // USDC
@@ -119,6 +201,187 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
       ],
     },
   },
+
+  // 4. Ethereum Mainnet (Live Multi-DEX Quoting, Ready for Router Deployment)
+  1: {
+    chainId: 1,
+    name: "Ethereum Mainnet",
+    vm: "evm",
+    wrappedNative: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+    nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+    rpcUrl: "https://ethereum-rpc.publicnode.com",
+    explorerUrl: "https://etherscan.io",
+    dex: {
+      v3Venues: [
+        {
+          id: "uniswap-v3",
+          name: "Uniswap V3",
+          router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+          quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
+          style: "swapRouter02",
+        },
+        {
+          id: "pancakeswap-v3",
+          name: "PancakeSwap V3 (Ethereum)",
+          router: "0x1b81D678ffb9C0263b24A97847620C99d213eB14",
+          quoter: "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
+          style: "swapRouterV1",
+          feeTiers: [100, 500, 2500, 10000],
+        },
+      ],
+      v2Venues: [
+        {
+          id: "uniswap-v2",
+          name: "Uniswap V2",
+          router: "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D",
+        },
+        {
+          id: "sushiswap-v2",
+          name: "SushiSwap V2",
+          router: "0xd9e1cE17f2641f24aE83637ab66a2cca9C378B9F",
+        },
+      ],
+      hubTokens: [
+        "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", // WETH
+        "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", // USDC
+        "0xdAC17F958D2ee523a2206206994597C13D831ec7", // USDT
+      ],
+    },
+  },
+
+  // 5. BNB Smart Chain (Live Multi-DEX Quoting, Ready for Router Deployment)
+  56: {
+    chainId: 56,
+    name: "BNB Smart Chain",
+    vm: "evm",
+    wrappedNative: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c",
+    nativeCurrency: { name: "BNB", symbol: "BNB", decimals: 18 },
+    rpcUrl: "https://bsc-rpc.publicnode.com",
+    explorerUrl: "https://bscscan.com",
+    dex: {
+      v3Venues: [
+        {
+          id: "pancakeswap-v3",
+          name: "PancakeSwap V3 (BSC)",
+          router: "0x1b81D678ffb9C0263b24A97847620C99d213eB14",
+          quoter: "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
+          style: "swapRouterV1",
+          feeTiers: [100, 500, 2500, 10000],
+        },
+        {
+          id: "uniswap-v3",
+          name: "Uniswap V3 (BSC)",
+          router: "0xB971eF87ede563556b2ED4b1C0b0019111Dd85d2",
+          quoter: "0x78D78E420Da98ad378D7799bE8f4AF69033EB077",
+          style: "swapRouter02",
+        },
+      ],
+      v2Venues: [
+        {
+          id: "pancakeswap-v2",
+          name: "PancakeSwap V2",
+          router: "0x10ED43C718714eb63d5aA57B78B54704E256024E",
+        },
+        {
+          id: "biswap-v2",
+          name: "BiSwap V2",
+          router: "0x3a6d8cA21D1CF76F653A67577FA0D27453350dD8",
+        },
+      ],
+      hubTokens: [
+        "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", // WBNB
+        "0x55d398326f99059fF775485246999027B3197955", // USDT
+        "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", // USDC
+      ],
+    },
+  },
+
+  // 6. Polygon PoS (Live Multi-DEX Quoting, Ready for Router Deployment)
+  137: {
+    chainId: 137,
+    name: "Polygon PoS",
+    vm: "evm",
+    wrappedNative: "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270",
+    nativeCurrency: { name: "POL", symbol: "POL", decimals: 18 },
+    rpcUrl: "https://polygon-bor-rpc.publicnode.com",
+    explorerUrl: "https://polygonscan.com",
+    dex: {
+      v3Venues: [
+        {
+          id: "uniswap-v3",
+          name: "Uniswap V3 (Polygon)",
+          router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+          quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
+          style: "swapRouter02",
+        },
+      ],
+      v2Venues: [
+        {
+          id: "quickswap-v2",
+          name: "QuickSwap V2",
+          router: "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff",
+        },
+        {
+          id: "sushiswap-v2",
+          name: "SushiSwap V2 (Polygon)",
+          router: "0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506",
+        },
+        {
+          id: "uniswap-v2",
+          name: "Uniswap V2 (Polygon)",
+          router: "0xedf6066a2b290C185783862C7F4776A2C8077AD1",
+        },
+      ],
+      hubTokens: [
+        "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270", // WPOL
+        "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", // USDC
+        "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", // USDT
+      ],
+    },
+  },
+
+  // 7. Optimism (Live Multi-DEX Quoting, Ready for Router Deployment)
+  10: {
+    chainId: 10,
+    name: "OP Mainnet",
+    vm: "evm",
+    wrappedNative: "0x4200000000000000000000000000000000000006",
+    nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+    rpcUrl: "https://optimism-rpc.publicnode.com",
+    explorerUrl: "https://optimistic.etherscan.io",
+    dex: {
+      v3Venues: [
+        {
+          id: "uniswap-v3",
+          name: "Uniswap V3 (Optimism)",
+          router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+          quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
+          style: "swapRouter02",
+        },
+      ],
+      v2Venues: [
+        {
+          id: "uniswap-v2",
+          name: "Uniswap V2 (Optimism)",
+          router: "0x4A7b5Da61326A6379179b40d00F57E5bbDC962c2",
+        },
+      ],
+      solidlyVenues: [
+        {
+          id: "velodrome-v2",
+          name: "Velodrome V2",
+          router: "0xa062aE8A9c5e11aaA026fc2670B0D65cCc8B2858",
+          factory: "0xF1046053aa5682b4F9a81b5481394DA16BE5FF5a",
+        },
+      ],
+      hubTokens: [
+        "0x4200000000000000000000000000000000000006", // WETH
+        "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", // USDC
+      ],
+    },
+  },
+
+  // 8. Solana Mainnet (Live Jupiter Multi-DEX SVM)
   101: {
     chainId: 101,
     name: "Solana Mainnet",
