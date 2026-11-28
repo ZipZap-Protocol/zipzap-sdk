@@ -49,6 +49,8 @@ export interface QuoteParams {
   tokenOut: string;
   /** Human-readable amount (e.g. "0.1", "100") or atomic units (wei / lamports) */
   amountIn: string;
+  /** Explicitly specify whether amountIn is "atomic" (wei/lamports), "human", or "auto" (default) */
+  amountMode?: "auto" | "human" | "atomic";
   slippageToleranceBps?: number;
   recipient?: string;
 }
@@ -94,6 +96,8 @@ export interface CrossChainQuoteParams {
   tokenIn: string;
   tokenOut: string;
   amountIn: string;
+  /** Explicitly specify whether amountIn is "atomic" (wei/lamports), "human", or "auto" (default) */
+  amountMode?: "auto" | "human" | "atomic";
   fromAddress?: string;
   /** Optional destination address (required for EVM <-> Solana swaps if different from fromAddress) */
   toAddress?: string;
@@ -103,13 +107,23 @@ export interface CrossChainQuoteParams {
 
 const V3_FEE_TIERS = [100, 500, 3000, 10000] as const;
 
-function parseAtomicAmount(amountStr: string, decimals: number): string {
+function parseAtomicAmount(
+  amountStr: string,
+  decimals: number,
+  mode: "auto" | "human" | "atomic" = "auto"
+): string {
   const trimmed = amountStr.trim();
+  if (mode === "atomic") {
+    return BigInt(trimmed).toString();
+  }
   if (trimmed.includes(".")) {
     const [whole, dec = ""] = trimmed.split(".");
     const paddedDec = (dec + "0".repeat(decimals)).slice(0, decimals);
     const atomic = BigInt(whole || "0") * 10n ** BigInt(decimals) + BigInt(paddedDec || "0");
     return atomic.toString();
+  }
+  if (mode === "human") {
+    return (BigInt(trimmed) * 10n ** BigInt(decimals)).toString();
   }
   if (BigInt(trimmed) <= 100_000n && decimals >= 6) {
     return (BigInt(trimmed) * 10n ** BigInt(decimals)).toString();
@@ -286,7 +300,7 @@ export class ZipZapClient {
     if (chain.vm === "solana") {
       const inDecimals = tokenInInfo?.decimals ?? 9;
       const outDecimals = tokenOutInfo?.decimals ?? 6;
-      const rawAmount = parseAtomicAmount(params.amountIn, inDecimals);
+      const rawAmount = parseAtomicAmount(params.amountIn, inDecimals, params.amountMode);
       const { baseUrl, headers } = this.getJupiterConfig();
 
       const res = await fetch(
@@ -329,7 +343,7 @@ export class ZipZapClient {
 
     const inDecimals = tokenInInfo?.decimals ?? 18;
     const outDecimals = tokenOutInfo?.decimals ?? 18;
-    const atomicAmountIn = BigInt(parseAtomicAmount(params.amountIn, inDecimals));
+    const atomicAmountIn = BigInt(parseAtomicAmount(params.amountIn, inDecimals, params.amountMode));
 
     const isNativeIn =
       tokenInInfo?.isNative === true ||
@@ -1471,7 +1485,7 @@ export class ZipZapClient {
     const toToken = tokenOutInfo?.address || params.tokenOut;
     const fromDecimals = tokenInInfo?.decimals ?? (srcChain.vm === "solana" ? 9 : 18);
     const toDecimals = tokenOutInfo?.decimals ?? (dstChain.vm === "solana" ? 9 : 18);
-    const rawAmount = parseAtomicAmount(params.amountIn, fromDecimals);
+    const rawAmount = parseAtomicAmount(params.amountIn, fromDecimals, params.amountMode);
 
     const defaultEvmAddr = "0x6Bc5569f6cfa6c6F947B72a39818f8CE5900158F";
     const defaultSolAddr = "2QRMVxEMSCuLTgpbWtdrHDZAZ59eWFifErGDPuSsXydt";
