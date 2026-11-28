@@ -13,7 +13,9 @@ export const CHAIN_TOKENS: Record<number, TokenInfo[]> = {
   8217: [
     { address: ZERO_ADDRESS, symbol: "KAIA", name: "Kaia Native", decimals: 18, isNative: true },
     { address: "0x19Aac5f612f524B754CA7e7c41cbFa2E981A4432", symbol: "WKAIA", name: "Wrapped KAIA", decimals: 18 },
-    { address: "0x5C13E303a62Fc5DEdf5B52D66873f2E59fEdADC2", symbol: "USDT", name: "Tether USD", decimals: 6 },
+    { address: "0xd077A400968890Eacc75cdc901F0356c943e4fDb", symbol: "USDt", name: "Tether USD (Kaia Native)", decimals: 6 },
+    { address: "0x5C13E303a62Fc5DEdf5B52D66873f2E59fEdADC2", symbol: "USDT", name: "Tether USD (Bridged)", decimals: 6 },
+    { address: "0xcee8faf64bb97a73bb51e115aa89c17ffa8dd167", symbol: "oUSDT", name: "Orbit Bridge Klaytn USDT", decimals: 6 },
     { address: "0x754288077D0ab68af294d1739504ea46e21b539e", symbol: "USDC", name: "USD Coin", decimals: 6 },
   ],
   // Base Mainnet (8453)

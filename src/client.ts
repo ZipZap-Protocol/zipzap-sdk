@@ -24,6 +24,8 @@ import {
   SUPPORTED_CHAINS,
   SWAPROUTER02_ABI,
   UNIVERSAL_ROUTER_ABI,
+  V2_FACTORY_ABI,
+  V2_PAIR_STATE_ABI,
   V2_ROUTER_ABI,
   V3_FACTORY_ABI,
   V3_POOL_STATE_ABI,
@@ -804,6 +806,63 @@ export class ZipZapClient {
                   functionName: "exchangeKctPos",
                   args: [poolTokenIn, amt, poolTokenOut, 1n, []],
                 }),
+              }),
+            };
+          } catch {
+            return null;
+          }
+        })()
+      );
+    }
+
+    // 4d. Direct V2 Factory Venues (e.g., CapybaraDEX V2, ClaimSwap V2 on Kaia — native ProtocolType.V2 execution)
+    for (const v2f of dex.v2FactoryVenues || []) {
+      quoteTasks.push(
+        (async (): Promise<EvmCandidate | null> => {
+          try {
+            const pairAddr = (await client.readContract({
+              address: v2f.factory,
+              abi: V2_FACTORY_ABI,
+              functionName: "getPair",
+              args: [poolTokenIn, poolTokenOut],
+            })) as `0x${string}`;
+            if (!pairAddr || pairAddr.toLowerCase() === ZERO_ADDRESS) return null;
+
+            const [token0, reserves] = await Promise.all([
+              client.readContract({ address: pairAddr, abi: V2_PAIR_STATE_ABI, functionName: "token0" }) as Promise<`0x${string}`>,
+              client.readContract({ address: pairAddr, abi: V2_PAIR_STATE_ABI, functionName: "getReserves" }) as Promise<readonly [bigint, bigint, number]>,
+            ]);
+
+            const zeroForOne = poolTokenIn.toLowerCase() === token0.toLowerCase();
+            const reserveIn = zeroForOne ? reserves[0] : reserves[1];
+            const reserveOut = zeroForOne ? reserves[1] : reserves[0];
+            if (!reserveIn || !reserveOut || reserveIn <= 0n || reserveOut <= 0n) return null;
+
+            const feeBps = BigInt(v2f.feeBps ?? 30);
+            const quotePair = (amt: bigint): bigint | null => {
+              const amtInWithFee = amt * (10000n - feeBps);
+              const denom = reserveIn * 10000n + amtInWithFee;
+              if (denom <= 0n) return null;
+              const out = (amtInWithFee * reserveOut) / denom;
+              return out > 0n ? out : null;
+            };
+
+            const out = quotePair(atomicAmountIn);
+            if (!out) return null;
+
+            return {
+              dex: v2f.name,
+              venue: v2f.id,
+              hops: 1,
+              path: [poolTokenIn, poolTokenOut],
+              amountOut: out,
+              requote: async (amt) => quotePair(amt),
+              encodeStep: () => ({
+                protocol: 0, // Native ZipZapRouter ProtocolType.V2 (direct pair swap!)
+                pool: pairAddr,
+                tokenIn: poolTokenIn,
+                tokenOut: poolTokenOut,
+                data: "0x" as `0x${string}`,
               }),
             };
           } catch {

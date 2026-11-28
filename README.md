@@ -74,7 +74,7 @@ console.log("Gas estimate:", sim.gasEstimate, "Will revert:", sim.willRevert);
 
 | Network | Chain ID | Integrated DEX Venues | ZipZapRouter |
 | :--- | :---: | :--- | :--- |
-| **Kaia Mainnet** | `8217` | DragonSwap V3, DragonSwap V2, **KLAYswap V3**, **KLAYswap V2** | `0x49d20E59Aa31Ba04F1FA6CD9a374A2d01A4228C6` |
+| **Kaia Mainnet** | `8217` | DragonSwap V3 (incl. 0.1% tier), DragonSwap V2, **CapybaraDEX V3**, **CapybaraDEX V2**, **KLAYswap V3**, **KLAYswap V2**, **ClaimSwap V2** | `0x49d20E59Aa31Ba04F1FA6CD9a374A2d01A4228C6` |
 | **Base Mainnet** | `8453` | **Uniswap V4**, Uniswap V3, PancakeSwap V3, Aerodrome (Volatile & Stable), Uniswap V2, SushiSwap V2 | `0x6A59007DB02466Bb421c5F1C7A9B6bd33ffC1Ad7` |
 | **Arbitrum One** | `42161` | **Uniswap V4**, Uniswap V3, PancakeSwap V3, Camelot V2, SushiSwap V2, Uniswap V2 | `0x34608F078dfa55bdc87592a970f6B259C8712aE7` |
 | **Ethereum Mainnet** | `1` | **Uniswap V4**, Uniswap V3, PancakeSwap V3, Uniswap V2, SushiSwap V2 | Live Quoting (Router Ready) |

@@ -41,6 +41,13 @@ export interface V3FactoryVenueConfig {
   feeTiers?: readonly number[];
 }
 
+export interface V2FactoryVenueConfig {
+  id: string;
+  name: string;
+  factory: `0x${string}`;
+  feeBps?: number; // default 30 (0.30%)
+}
+
 export interface KlayswapV2VenueConfig {
   id: string;
   name: string;
@@ -52,6 +59,7 @@ export interface ChainDexConfig {
   v3Venues: V3VenueConfig[];
   v3FactoryVenues?: V3FactoryVenueConfig[];
   v2Venues: V2VenueConfig[];
+  v2FactoryVenues?: V2FactoryVenueConfig[];
   solidlyVenues?: SolidlyVenueConfig[];
   camelotVenues?: CamelotVenueConfig[];
   klayswapV2Venues?: KlayswapV2VenueConfig[];
@@ -98,9 +106,16 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
           router: "0xA324880f884036E3d21a09B90269E1aC57c7EC8a",
           quoter: "0x673d88960D320909af24db6eE7665aF223fec060",
           style: "swapRouterV1",
+          feeTiers: [100, 500, 1000, 3000, 10000],
         },
       ],
       v3FactoryVenues: [
+        {
+          id: "capybaradex-v3",
+          name: "CapybaraDEX V3",
+          factory: "0xC4C8310080F209629EC4c349cb2A3c6720e1176D",
+          feeTiers: [100, 500, 3000, 10000],
+        },
         {
           id: "klayswap-v3",
           name: "KLAYswap V3",
@@ -115,6 +130,20 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
           router: "0x8203cBc504CE43c3Cad07Be0e057f25B1d4DB578",
         },
       ],
+      v2FactoryVenues: [
+        {
+          id: "capybaradex-v2",
+          name: "CapybaraDEX V2",
+          factory: "0xE4296d6161c8a1554a18dba79C0f825cE23bAE42",
+          feeBps: 30,
+        },
+        {
+          id: "claimswap-v2",
+          name: "ClaimSwap V2",
+          factory: "0x3679c3766E70133Ee4A7eb76031E49d3d1f2B50c",
+          feeBps: 30,
+        },
+      ],
       klayswapV2Venues: [
         {
           id: "klayswap-v2",
@@ -124,6 +153,7 @@ export const SUPPORTED_CHAINS: Record<number, ChainConfig> = {
       ],
       hubTokens: [
         "0x19Aac5f612f524B754CA7e7c41cbFa2E981A4432", // WKAIA
+        "0xd077A400968890Eacc75cdc901F0356c943e4fDb", // Native USDt (Kaia)
         "0x5C13E303a62Fc5DEdf5B52D66873f2E59fEdADC2", // USDT
       ],
     },
@@ -932,5 +962,33 @@ export const KLAYSWAP_V2_POOL_ABI = [
       { name: "amount", type: "uint256" },
     ],
     outputs: [{ name: "amountOut", type: "uint256" }],
+  },
+] as const;
+
+export const V2_FACTORY_ABI = [
+  {
+    type: "function",
+    name: "getPair",
+    stateMutability: "view",
+    inputs: [
+      { name: "tokenA", type: "address" },
+      { name: "tokenB", type: "address" },
+    ],
+    outputs: [{ name: "pair", type: "address" }],
+  },
+] as const;
+
+export const V2_PAIR_STATE_ABI = [
+  { type: "function", name: "token0", stateMutability: "view", inputs: [], outputs: [{ name: "", type: "address" }] },
+  {
+    type: "function",
+    name: "getReserves",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [
+      { name: "reserve0", type: "uint112" },
+      { name: "reserve1", type: "uint112" },
+      { name: "blockTimestampLast", type: "uint32" },
+    ],
   },
 ] as const;
