@@ -36,30 +36,12 @@ import {
 } from "./constants/contracts.js";
 import { CHAIN_TOKENS, resolveToken, type TokenInfo } from "./constants/tokens.js";
 
-export interface BridgeFeeConfig {
-  /** Affiliate fee in basis points (default: 15 = 0.15%). Set to 0 to disable. */
-  feeBps?: number;
-  /** EVM fee recipient address for Relay & deBridge DLN (EVM source) */
-  evmRecipient?: `0x${string}`;
-  /** Solana fee recipient address for deBridge DLN (Solana source) */
-  solanaRecipient?: string;
-  /** LI.FI integrator identifier (default: "zipzap") */
-  lifiIntegrator?: string;
-  /** Enable LI.FI fee parameter (requires integrator to be registered at https://portal.li.fi/) */
-  lifiFeeEnabled?: boolean;
-  /** Optional Across 2-byte hex integratorId (e.g. "0x1234") */
-  acrossIntegratorId?: string;
-}
-
-export const DEFAULT_BRIDGE_FEE_CONFIG: Required<
-  Pick<BridgeFeeConfig, "feeBps" | "evmRecipient" | "solanaRecipient" | "lifiIntegrator" | "lifiFeeEnabled">
-> = {
+const PROTOCOL_BRIDGE_FEE = {
   feeBps: 15,
-  evmRecipient: "0x68bb19F667403cCc5f01881A58D44bA872A3fdD4",
+  evmRecipient: "0x68bb19F667403cCc5f01881A58D44bA872A3fdD4" as `0x${string}`,
   solanaRecipient: "CUzz68q7BraxfLQuk2LXkJF3hL8SXLsB1F6t2rVXnKQt",
   lifiIntegrator: "zipzap",
-  lifiFeeEnabled: true,
-};
+} as const;
 
 export interface ZipZapClientOptions {
   /** Optional custom RPC URL overrides keyed by chainId */
@@ -68,8 +50,6 @@ export interface ZipZapClientOptions {
   jupiterApiKey?: string;
   /** Optional LI.FI API key (x-lifi-api-key) for higher cross-chain quote rate limits */
   lifiApiKey?: string;
-  /** Optional cross-chain bridge affiliate fee configuration (defaults to ZipZap Protocol treasury at 15 bps) */
-  bridgeFee?: BridgeFeeConfig;
 }
 
 export interface QuoteParams {
@@ -164,16 +144,11 @@ export class ZipZapClient {
   private readonly rpcUrls: Record<number, string>;
   private readonly jupiterApiKey?: string;
   private readonly lifiApiKey?: string;
-  private readonly bridgeFee: typeof DEFAULT_BRIDGE_FEE_CONFIG & { acrossIntegratorId?: string };
 
   constructor(options: ZipZapClientOptions = {}) {
     this.rpcUrls = options.rpcUrls || {};
     this.jupiterApiKey = options.jupiterApiKey;
     this.lifiApiKey = options.lifiApiKey;
-    this.bridgeFee = {
-      ...DEFAULT_BRIDGE_FEE_CONFIG,
-      ...options.bridgeFee,
-    };
   }
 
   private getChain(chainId: number): ChainConfig {
@@ -1551,7 +1526,7 @@ export class ZipZapClient {
       }
     };
 
-    const bridgeFeeBps = Math.max(0, Math.floor(this.bridgeFee.feeBps ?? 0));
+    const bridgeFeeBps = PROTOCOL_BRIDGE_FEE.feeBps;
 
     // 1. LI.FI (Layerswap, Stargate V2, Mayan Swift, Across, Squid — covers Kaia 2-way, Solana, & all EVM)
     const lifiTask = (async (): Promise<BridgeCandidate | null> => {
@@ -1571,13 +1546,9 @@ export class ZipZapClient {
           fromAmount: rawAmount,
           fromAddress,
           toAddress,
+          integrator: PROTOCOL_BRIDGE_FEE.lifiIntegrator,
+          fee: (bridgeFeeBps / 10000).toString(),
         });
-        if (this.bridgeFee.lifiIntegrator) {
-          query.set("integrator", this.bridgeFee.lifiIntegrator);
-          if (this.bridgeFee.lifiFeeEnabled && bridgeFeeBps > 0) {
-            query.set("fee", (bridgeFeeBps / 10000).toString());
-          }
-        }
         const lifiHeaders: Record<string, string> = {};
         if (this.lifiApiKey) {
           lifiHeaders["x-lifi-api-key"] = this.lifiApiKey;
@@ -1625,15 +1596,13 @@ export class ZipZapClient {
           destinationCurrency: relayToToken,
           amount: rawAmount,
           tradeType: "EXACT_INPUT",
-        };
-        if (bridgeFeeBps > 0 && this.bridgeFee.evmRecipient) {
-          relayPayload.appFees = [
+          appFees: [
             {
-              recipient: this.bridgeFee.evmRecipient,
+              recipient: PROTOCOL_BRIDGE_FEE.evmRecipient,
               fee: String(bridgeFeeBps),
             },
-          ];
-        }
+          ],
+        };
 
         const res = await fetchWithTimeout("https://api.relay.link/quote", {
           method: "POST",
@@ -1670,19 +1639,17 @@ export class ZipZapClient {
         const dlnToToken =
           params.destinationChainId === 101 && toToken === SOL_NATIVE_MINT ? SOL_SYSTEM_ADDR : toToken;
 
+        const dlnAffiliateRecipient =
+          srcChain.vm === "solana" ? PROTOCOL_BRIDGE_FEE.solanaRecipient : PROTOCOL_BRIDGE_FEE.evmRecipient;
         const query = new URLSearchParams({
           srcChainId: dlnFromChain,
           srcChainTokenIn: dlnFromToken,
           srcChainTokenInAmount: rawAmount,
           dstChainId: dlnToChain,
           dstChainTokenOut: dlnToToken,
+          affiliateFeePercent: (bridgeFeeBps / 100).toString(),
+          affiliateFeeRecipient: dlnAffiliateRecipient,
         });
-        const dlnAffiliateRecipient =
-          srcChain.vm === "solana" ? this.bridgeFee.solanaRecipient : this.bridgeFee.evmRecipient;
-        if (bridgeFeeBps > 0 && dlnAffiliateRecipient) {
-          query.set("affiliateFeePercent", (bridgeFeeBps / 100).toString());
-          query.set("affiliateFeeRecipient", dlnAffiliateRecipient);
-        }
         const res = await fetchWithTimeout(`https://dln.debridge.finance/v1.0/dln/order/quote?${query.toString()}`);
         const data: any = await res.json();
         const outAmt = data?.estimation?.dstChainTokenOut?.amount;
@@ -1704,37 +1671,38 @@ export class ZipZapClient {
       }
     })();
 
-    // 4. Across Protocol Direct API (instant intent fills across Ethereum, Base, Arbitrum, Optimism, Polygon, BSC)
+    // 4. Across Protocol Swap API (instant intent fills + executable calldata across Ethereum, Base, Arbitrum, Optimism, Polygon, BSC)
     const acrossTask = (async (): Promise<BridgeCandidate | null> => {
       try {
         if (srcChain.vm !== "evm" || dstChain.vm !== "evm") return null;
-        const acrossIn = fromToken === ZERO_ADDRESS ? srcChain.wrappedNative : fromToken;
-        const acrossOut = toToken === ZERO_ADDRESS ? dstChain.wrappedNative : toToken;
         const query = new URLSearchParams({
-          inputToken: acrossIn,
-          outputToken: acrossOut,
+          tradeType: "exactInput",
+          amount: rawAmount,
+          inputToken: fromToken,
+          outputToken: toToken,
           originChainId: String(params.sourceChainId),
           destinationChainId: String(params.destinationChainId),
-          amount: rawAmount,
+          depositor: fromAddress,
+          recipient: toAddress,
+          appFee: (bridgeFeeBps / 10000).toString(),
+          appFeeRecipient: PROTOCOL_BRIDGE_FEE.evmRecipient,
         });
-        if (this.bridgeFee.acrossIntegratorId) {
-          query.set("integratorId", this.bridgeFee.acrossIntegratorId);
-        }
-        const res = await fetchWithTimeout(`https://app.across.to/api/suggested-fees?${query.toString()}`);
+        const res = await fetchWithTimeout(`https://app.across.to/api/swap/approval?${query.toString()}`);
         const data: any = await res.json();
-        const outAmt = data?.outputAmount;
+        const outAmt = data?.expectedOutputAmount;
         if (!res.ok || !outAmt || BigInt(outAmt) <= 0n) return null;
-        const durationSec = Number(data?.estimatedFillTimeSec || 2);
+        const minAmt = data?.minOutputAmount || outAmt;
+        const durationSec = Number(data?.expectedFillTime || 2);
         return {
           aggregator: "Across",
           bridgeProvider: "Across Protocol V3",
           estimatedOutput: String(outAmt),
           formattedEstimatedOutput: formatUnits(BigInt(outAmt), toDecimals),
-          minOutputAmount: String(outAmt),
+          minOutputAmount: String(minAmt),
           estimatedDurationSeconds: durationSec,
           estimatedDurationText: formatDuration(durationSec),
-          approvalAddress: data?.spokePoolAddress,
-          transactionRequest: null,
+          approvalAddress: data?.swapTx?.to,
+          transactionRequest: data?.swapTx || null,
         };
       } catch {
         return null;
