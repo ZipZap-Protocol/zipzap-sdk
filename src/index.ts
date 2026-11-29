@@ -1,5 +1,7 @@
 export {
   ZipZapClient,
+  DEFAULT_BRIDGE_FEE_CONFIG,
+  type BridgeFeeConfig,
   type ZipZapClientOptions,
   type QuoteParams,
   type BuildSwapTxParams,

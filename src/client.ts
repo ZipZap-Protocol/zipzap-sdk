@@ -36,11 +36,38 @@ import {
 } from "./constants/contracts.js";
 import { CHAIN_TOKENS, resolveToken, type TokenInfo } from "./constants/tokens.js";
 
+export interface BridgeFeeConfig {
+  /** Affiliate fee in basis points (default: 15 = 0.15%). Set to 0 to disable. */
+  feeBps?: number;
+  /** EVM fee recipient address for Relay & deBridge DLN (EVM source) */
+  evmRecipient?: `0x${string}`;
+  /** Solana fee recipient address for deBridge DLN (Solana source) */
+  solanaRecipient?: string;
+  /** LI.FI integrator identifier (default: "zipzap-protocol") */
+  lifiIntegrator?: string;
+  /** Enable LI.FI fee parameter (requires integrator to be registered at https://portal.li.fi/) */
+  lifiFeeEnabled?: boolean;
+  /** Optional Across 2-byte hex integratorId (e.g. "0x1234") */
+  acrossIntegratorId?: string;
+}
+
+export const DEFAULT_BRIDGE_FEE_CONFIG: Required<
+  Pick<BridgeFeeConfig, "feeBps" | "evmRecipient" | "solanaRecipient" | "lifiIntegrator" | "lifiFeeEnabled">
+> = {
+  feeBps: 15,
+  evmRecipient: "0x68bb19F667403cCc5f01881A58D44bA872A3fdD4",
+  solanaRecipient: "CUzz68q7BraxfLQuk2LXkJF3hL8SXLsB1F6t2rVXnKQt",
+  lifiIntegrator: "zipzap-protocol",
+  lifiFeeEnabled: false,
+};
+
 export interface ZipZapClientOptions {
   /** Optional custom RPC URL overrides keyed by chainId */
   rpcUrls?: Record<number, string>;
   /** Optional Jupiter API key for higher Solana rate limits */
   jupiterApiKey?: string;
+  /** Optional cross-chain bridge affiliate fee configuration (defaults to ZipZap Protocol treasury at 15 bps) */
+  bridgeFee?: BridgeFeeConfig;
 }
 
 export interface QuoteParams {
@@ -134,10 +161,15 @@ function parseAtomicAmount(
 export class ZipZapClient {
   private readonly rpcUrls: Record<number, string>;
   private readonly jupiterApiKey?: string;
+  private readonly bridgeFee: typeof DEFAULT_BRIDGE_FEE_CONFIG & { acrossIntegratorId?: string };
 
   constructor(options: ZipZapClientOptions = {}) {
     this.rpcUrls = options.rpcUrls || {};
     this.jupiterApiKey = options.jupiterApiKey;
+    this.bridgeFee = {
+      ...DEFAULT_BRIDGE_FEE_CONFIG,
+      ...options.bridgeFee,
+    };
   }
 
   private getChain(chainId: number): ChainConfig {
@@ -1515,6 +1547,8 @@ export class ZipZapClient {
       }
     };
 
+    const bridgeFeeBps = Math.max(0, Math.floor(this.bridgeFee.feeBps ?? 0));
+
     // 1. LI.FI (Layerswap, Stargate V2, Mayan Swift, Across, Squid — covers Kaia 2-way, Solana, & all EVM)
     const lifiTask = (async (): Promise<BridgeCandidate | null> => {
       try {
@@ -1534,6 +1568,12 @@ export class ZipZapClient {
           fromAddress,
           toAddress,
         });
+        if (this.bridgeFee.lifiIntegrator) {
+          query.set("integrator", this.bridgeFee.lifiIntegrator);
+          if (this.bridgeFee.lifiFeeEnabled && bridgeFeeBps > 0) {
+            query.set("fee", (bridgeFeeBps / 10000).toString());
+          }
+        }
         const res = await fetchWithTimeout(`https://li.quest/v1/quote?${query.toString()}`);
         const data: any = await res.json();
         if (!res.ok || !data?.estimate?.toAmount) return null;
@@ -1566,19 +1606,29 @@ export class ZipZapClient {
         const relayToToken =
           params.destinationChainId === 101 && toToken === SOL_NATIVE_MINT ? SOL_SYSTEM_ADDR : toToken;
 
+        const relayPayload: Record<string, any> = {
+          user: fromAddress,
+          recipient: toAddress,
+          originChainId: relayFromChain,
+          destinationChainId: relayToChain,
+          originCurrency: relayFromToken,
+          destinationCurrency: relayToToken,
+          amount: rawAmount,
+          tradeType: "EXACT_INPUT",
+        };
+        if (bridgeFeeBps > 0 && this.bridgeFee.evmRecipient) {
+          relayPayload.appFees = [
+            {
+              recipient: this.bridgeFee.evmRecipient,
+              fee: String(bridgeFeeBps),
+            },
+          ];
+        }
+
         const res = await fetchWithTimeout("https://api.relay.link/quote", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            user: fromAddress,
-            recipient: toAddress,
-            originChainId: relayFromChain,
-            destinationChainId: relayToChain,
-            originCurrency: relayFromToken,
-            destinationCurrency: relayToToken,
-            amount: rawAmount,
-            tradeType: "EXACT_INPUT",
-          }),
+          body: JSON.stringify(relayPayload),
         });
         const data: any = await res.json();
         const outAmt = data?.details?.currencyOut?.amount;
@@ -1617,6 +1667,12 @@ export class ZipZapClient {
           dstChainId: dlnToChain,
           dstChainTokenOut: dlnToToken,
         });
+        const dlnAffiliateRecipient =
+          srcChain.vm === "solana" ? this.bridgeFee.solanaRecipient : this.bridgeFee.evmRecipient;
+        if (bridgeFeeBps > 0 && dlnAffiliateRecipient) {
+          query.set("affiliateFeePercent", (bridgeFeeBps / 100).toString());
+          query.set("affiliateFeeRecipient", dlnAffiliateRecipient);
+        }
         const res = await fetchWithTimeout(`https://dln.debridge.finance/v1.0/dln/order/quote?${query.toString()}`);
         const data: any = await res.json();
         const outAmt = data?.estimation?.dstChainTokenOut?.amount;
@@ -1651,6 +1707,9 @@ export class ZipZapClient {
           destinationChainId: String(params.destinationChainId),
           amount: rawAmount,
         });
+        if (this.bridgeFee.acrossIntegratorId) {
+          query.set("integratorId", this.bridgeFee.acrossIntegratorId);
+        }
         const res = await fetchWithTimeout(`https://app.across.to/api/suggested-fees?${query.toString()}`);
         const data: any = await res.json();
         const outAmt = data?.outputAmount;
@@ -1701,6 +1760,7 @@ export class ZipZapClient {
     return {
       success: true,
       priority,
+      bridgeFeeBps,
       sourceChain: { chainId: srcChain.chainId, name: srcChain.name },
       destinationChain: { chainId: dstChain.chainId, name: dstChain.name },
       tokenIn: { address: fromToken, symbol: tokenInInfo?.symbol || params.tokenIn, decimals: fromDecimals },
