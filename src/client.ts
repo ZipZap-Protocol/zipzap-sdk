@@ -43,7 +43,7 @@ export interface BridgeFeeConfig {
   evmRecipient?: `0x${string}`;
   /** Solana fee recipient address for deBridge DLN (Solana source) */
   solanaRecipient?: string;
-  /** LI.FI integrator identifier (default: "zipzap-protocol") */
+  /** LI.FI integrator identifier (default: "zipzap") */
   lifiIntegrator?: string;
   /** Enable LI.FI fee parameter (requires integrator to be registered at https://portal.li.fi/) */
   lifiFeeEnabled?: boolean;
@@ -57,8 +57,8 @@ export const DEFAULT_BRIDGE_FEE_CONFIG: Required<
   feeBps: 15,
   evmRecipient: "0x68bb19F667403cCc5f01881A58D44bA872A3fdD4",
   solanaRecipient: "CUzz68q7BraxfLQuk2LXkJF3hL8SXLsB1F6t2rVXnKQt",
-  lifiIntegrator: "zipzap-protocol",
-  lifiFeeEnabled: false,
+  lifiIntegrator: "zipzap",
+  lifiFeeEnabled: true,
 };
 
 export interface ZipZapClientOptions {
@@ -66,6 +66,8 @@ export interface ZipZapClientOptions {
   rpcUrls?: Record<number, string>;
   /** Optional Jupiter API key for higher Solana rate limits */
   jupiterApiKey?: string;
+  /** Optional LI.FI API key (x-lifi-api-key) for higher cross-chain quote rate limits */
+  lifiApiKey?: string;
   /** Optional cross-chain bridge affiliate fee configuration (defaults to ZipZap Protocol treasury at 15 bps) */
   bridgeFee?: BridgeFeeConfig;
 }
@@ -161,11 +163,13 @@ function parseAtomicAmount(
 export class ZipZapClient {
   private readonly rpcUrls: Record<number, string>;
   private readonly jupiterApiKey?: string;
+  private readonly lifiApiKey?: string;
   private readonly bridgeFee: typeof DEFAULT_BRIDGE_FEE_CONFIG & { acrossIntegratorId?: string };
 
   constructor(options: ZipZapClientOptions = {}) {
     this.rpcUrls = options.rpcUrls || {};
     this.jupiterApiKey = options.jupiterApiKey;
+    this.lifiApiKey = options.lifiApiKey;
     this.bridgeFee = {
       ...DEFAULT_BRIDGE_FEE_CONFIG,
       ...options.bridgeFee,
@@ -1574,7 +1578,13 @@ export class ZipZapClient {
             query.set("fee", (bridgeFeeBps / 10000).toString());
           }
         }
-        const res = await fetchWithTimeout(`https://li.quest/v1/quote?${query.toString()}`);
+        const lifiHeaders: Record<string, string> = {};
+        if (this.lifiApiKey) {
+          lifiHeaders["x-lifi-api-key"] = this.lifiApiKey;
+        }
+        const res = await fetchWithTimeout(`https://li.quest/v1/quote?${query.toString()}`, {
+          headers: lifiHeaders,
+        });
         const data: any = await res.json();
         if (!res.ok || !data?.estimate?.toAmount) return null;
         const toAmount = String(data.estimate.toAmount);
