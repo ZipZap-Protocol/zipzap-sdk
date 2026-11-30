@@ -6,6 +6,7 @@ export {
   type SimulateSwapParams,
   type BridgeAggregatorName,
   type DynamicBridgeChain,
+  type VerifiedBridgeToken,
   type BridgeCandidate,
   type CrossChainQuoteParams,
 } from "./client.js";

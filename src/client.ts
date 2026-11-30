@@ -99,6 +99,12 @@ export interface DynamicBridgeChain {
   bridges: BridgeAggregatorName[];
 }
 
+export interface VerifiedBridgeToken extends TokenInfo {
+  logoURI?: string;
+  priceUsd?: string;
+  verified: boolean;
+}
+
 export interface BridgeCandidate {
   aggregator: BridgeAggregatorName;
   bridgeProvider: string;
@@ -131,6 +137,8 @@ export interface CrossChainQuoteParams {
   priority?: "best_return" | "fastest";
   /** Automatically fall back to a 2-hop route via a liquid hub chain (Arbitrum/Base USDC) if no 1-hop bridge exists (default: true) */
   allowMultiHop?: boolean;
+  /** Automatically pre-swap non-bridgeable source tokens (e.g. KAIA -> USDT on Kaia) via ZipZap DEX before bridging (default: true) */
+  allowSourceSwap?: boolean;
 }
 
 const V3_FEE_TIERS = [100, 500, 3000, 10000] as const;
@@ -164,6 +172,7 @@ export class ZipZapClient {
   private readonly jupiterApiKey?: string;
   private readonly lifiApiKey?: string;
   private bridgeChainsCache: { fetchedAt: number; chains: DynamicBridgeChain[] } | null = null;
+  private readonly bridgeTokensCache = new Map<number, { fetchedAt: number; tokens: VerifiedBridgeToken[] }>();
   private static readonly BRIDGE_CHAINS_TTL_MS = 10 * 60 * 1000;
 
   constructor(options: ZipZapClientOptions = {}) {
@@ -1691,6 +1700,168 @@ export class ZipZapClient {
     return chains;
   }
 
+  /**
+   * Returns verified tokens (native + stables + blue-chips + verified ERC-20/SPL) with
+   * CoinGecko / TrustWallet / DeBank logoURIs for ANY of the 50+ supported mainnets.
+   * Cached per chain for 10 minutes.
+   */
+  public async getBridgeTokens(
+    chainId: number,
+    options?: { search?: string; limit?: number; forceRefresh?: boolean }
+  ): Promise<VerifiedBridgeToken[]> {
+    const now = Date.now();
+    const cached = this.bridgeTokensCache.get(chainId);
+    let list: VerifiedBridgeToken[] = [];
+
+    if (!options?.forceRefresh && cached && now - cached.fetchedAt < ZipZapClient.BRIDGE_CHAINS_TTL_MS) {
+      list = cached.tokens;
+    } else {
+      const byAddr = new Map<string, VerifiedBridgeToken>();
+      const SOL_NATIVE_MINT = "So11111111111111111111111111111111111111112";
+      const SOL_SYSTEM_ADDR = "11111111111111111111111111111111";
+
+      const addToken = (tok: VerifiedBridgeToken) => {
+        const key = tok.address.toLowerCase();
+        const existing = byAddr.get(key);
+        if (existing) {
+          if (!existing.logoURI && tok.logoURI) existing.logoURI = tok.logoURI;
+          if (!existing.priceUsd && tok.priceUsd) existing.priceUsd = tok.priceUsd;
+          return;
+        }
+        byAddr.set(key, tok);
+      };
+
+      // 1. Seed curated static tokens (for the 8 core chains)
+      for (const t of CHAIN_TOKENS[chainId] || []) {
+        addToken({ ...t, verified: true });
+      }
+
+      // 2. Live verified tokens with CoinGecko / TrustWallet / DeBank logos from LI.FI
+      const lifiChainId = chainId === 101 ? "1151111081099710" : String(chainId);
+      const lifiHeaders: Record<string, string> = {};
+      if (this.lifiApiKey) lifiHeaders["x-lifi-api-key"] = this.lifiApiKey;
+
+      try {
+        const res = await this.fetchWithTimeout(
+          `https://li.quest/v1/tokens?chains=${lifiChainId}`,
+          { headers: lifiHeaders },
+          8000
+        );
+        const data: any = await res.json();
+        const rawList = data?.tokens?.[lifiChainId];
+        if (res.ok && Array.isArray(rawList)) {
+          for (const t of rawList) {
+            if (!t?.address || !t?.symbol || typeof t.decimals !== "number") continue;
+            const addr =
+              chainId === 101 && t.address === SOL_SYSTEM_ADDR ? SOL_NATIVE_MINT : String(t.address);
+            const isNative =
+              addr.toLowerCase() === ZERO_ADDRESS ||
+              (chainId === 101 && addr === SOL_NATIVE_MINT);
+            addToken({
+              symbol: String(t.symbol),
+              name: String(t.name || t.symbol),
+              address: addr,
+              decimals: t.decimals,
+              isNative,
+              logoURI: typeof t.logoURI === "string" ? t.logoURI : undefined,
+              priceUsd: typeof t.priceUSD === "string" ? t.priceUSD : undefined,
+              verified: true,
+            });
+          }
+        }
+      } catch {
+        // ignore and fall back to Relay / chain native
+      }
+
+      // 3. Fallback for Relay-only mainnets (e.g. Manta Pacific, Zircuit, BOB, Zora)
+      if (byAddr.size === 0) {
+        try {
+          const relayChainId = chainId === 101 ? 792703809 : chainId;
+          const res = await this.fetchWithTimeout(
+            "https://api.relay.link/currencies/v2",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                defaultList: true,
+                chainIds: [relayChainId],
+                limit: 30,
+              }),
+            },
+            8000
+          );
+          const data: any = await res.json();
+          if (res.ok && Array.isArray(data)) {
+            for (const t of data) {
+              if (!t?.address || !t?.symbol || typeof t.decimals !== "number") continue;
+              const isNative = String(t.address).toLowerCase() === ZERO_ADDRESS;
+              addToken({
+                symbol: String(t.symbol),
+                name: String(t.name || t.symbol),
+                address: String(t.address),
+                decimals: t.decimals,
+                isNative,
+                logoURI: typeof t.metadata?.logoURI === "string" ? t.metadata.logoURI : undefined,
+                verified: Boolean(t.metadata?.verified ?? true),
+              });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // 4. Always ensure the chain's native gas token is present
+      const chainMeta = await this.resolveBridgeChain(chainId);
+      const nativeAddr = chainMeta.vm === "solana" ? SOL_NATIVE_MINT : ZERO_ADDRESS;
+      if (!byAddr.has(nativeAddr.toLowerCase())) {
+        addToken({
+          symbol: chainMeta.nativeSymbol,
+          name: `${chainMeta.name} Native`,
+          address: nativeAddr,
+          decimals: chainMeta.nativeDecimals,
+          isNative: true,
+          verified: true,
+        });
+      }
+
+      const priorityRank = (t: VerifiedBridgeToken): number => {
+        if (t.isNative) return 0;
+        const sym = t.symbol.toUpperCase();
+        if (sym === "USDC" || sym === "USDC.E") return 1;
+        if (sym === "USDT" || sym === "USD₮" || sym === "USDT0") return 2;
+        if (sym === "WETH" || sym === "ETH") return 3;
+        if (sym === "WBTC" || sym === "CBBTC" || sym === "BTCB") return 4;
+        if (sym === "DAI" || sym === "USDS") return 5;
+        if (t.logoURI && t.priceUsd && Number(t.priceUsd) > 0) return 10;
+        if (t.logoURI) return 20;
+        return 30;
+      };
+
+      list = Array.from(byAddr.values()).sort((a, b) => {
+        const diff = priorityRank(a) - priorityRank(b);
+        if (diff !== 0) return diff;
+        return a.symbol.localeCompare(b.symbol);
+      });
+
+      this.bridgeTokensCache.set(chainId, { fetchedAt: now, tokens: list });
+    }
+
+    let filtered = list;
+    if (options?.search && options.search.trim()) {
+      const q = options.search.trim().toLowerCase();
+      filtered = list.filter(
+        (t) =>
+          t.symbol.toLowerCase().includes(q) ||
+          t.name.toLowerCase().includes(q) ||
+          t.address.toLowerCase() === q
+      );
+    }
+
+    const limit = options?.limit ?? 50;
+    return filtered.slice(0, Math.max(1, limit));
+  }
+
   private async resolveBridgeChain(chainId: number): Promise<{
     chainId: number;
     name: string;
@@ -2067,10 +2238,88 @@ export class ZipZapClient {
     };
   }
 
-  public async getCrossChainQuote(params: CrossChainQuoteParams) {
+  public async getCrossChainQuote(params: CrossChainQuoteParams): Promise<any> {
     const direct = await this.quoteDirectBridge(params);
     if (direct.found) {
-      return direct.quote;
+      return {
+        ...direct.quote,
+        requiresSourceSwap: false,
+      };
+    }
+
+    // Automatic Source Pre-Swap: if tokenIn is not directly bridgeable (e.g. KAIA -> BSC, or any altcoin
+    // on our 8 DEX-aggregated chains), swap tokenIn -> canonical bridge collateral (e.g. USDT on Kaia,
+    // USDC on Base/Arb/Eth/Polygon/OP/Solana) via ZipZap DEX, then bridge (1-hop or 2-hop)!
+    if (params.allowSourceSwap !== false) {
+      const CANONICAL_BRIDGE_COLLATERAL: Record<number, { address: string; symbol: string; decimals: number }> = {
+        8217: { address: "0xd077a400968890eacc75cdc901f0356c943e4fdb", symbol: "USDT", decimals: 6 },
+        8453: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC", decimals: 6 },
+        42161: { address: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", symbol: "USDC", decimals: 6 },
+        1: { address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", symbol: "USDC", decimals: 6 },
+        56: { address: "0x55d398326f99059fF775485246999027B3197955", symbol: "USDT", decimals: 18 },
+        137: { address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", symbol: "USDC", decimals: 6 },
+        10: { address: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", symbol: "USDC", decimals: 6 },
+        101: { address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", symbol: "USDC", decimals: 6 },
+      };
+
+      const collateral = CANONICAL_BRIDGE_COLLATERAL[params.sourceChainId];
+      const alreadyCollateral =
+        collateral &&
+        (direct.tokenIn.address.toLowerCase() === collateral.address.toLowerCase() ||
+          direct.tokenIn.symbol.toUpperCase() === collateral.symbol.toUpperCase());
+
+      if (collateral && !alreadyCollateral && SUPPORTED_CHAINS[params.sourceChainId]) {
+        try {
+          const preSwap: any = await this.getQuote({
+            chainId: params.sourceChainId,
+            tokenIn: direct.tokenIn.address,
+            tokenOut: collateral.address,
+            amountIn: direct.rawAmount,
+            amountMode: "atomic",
+          });
+
+          if (preSwap?.quotedExpectedOutput && BigInt(preSwap.quotedExpectedOutput) > 0n) {
+            const bridged = await this.getCrossChainQuote({
+              ...params,
+              tokenIn: collateral.address,
+              tokenInDecimals: collateral.decimals,
+              amountIn: String(preSwap.quotedExpectedOutput),
+              amountMode: "atomic",
+              allowSourceSwap: false,
+            });
+
+            const preSwapLabel = preSwap.bestDex || "ZipZap DEX";
+            const totalDurationSec = Number(bridged.estimatedDurationSeconds || 15) + 3;
+            const totalDurationText =
+              totalDurationSec < 60
+                ? `~${totalDurationSec}s`
+                : `~${Math.floor(totalDurationSec / 60)}m ${totalDurationSec % 60}s`;
+
+            return {
+              ...bridged,
+              requiresSourceSwap: true,
+              tokenIn: direct.tokenIn,
+              amountIn: direct.rawAmount,
+              aggregator: `ZipZap DEX -> ${bridged.aggregator}`,
+              bridgeProvider: `${preSwapLabel} -> ${bridged.bridgeProvider}`,
+              estimatedDurationSeconds: totalDurationSec,
+              estimatedDurationText: totalDurationText,
+              sourceSwap: {
+                chainId: params.sourceChainId,
+                dex: preSwapLabel,
+                tokenIn: direct.tokenIn,
+                bridgeToken: collateral,
+                expectedBridgeInputAtomic: String(preSwap.quotedExpectedOutput),
+                formattedBridgeInput: preSwap.formattedExpectedOutput,
+                quote: preSwap,
+              },
+              bridgeQuote: bridged,
+            };
+          }
+        } catch {
+          // Fall through to 2-hop hub fallback if source pre-swap fails
+        }
+      }
     }
 
     // Automatic 2-hop hub fallback when no single bridge connects sourceChainId -> destinationChainId
