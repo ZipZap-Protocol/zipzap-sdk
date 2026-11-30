@@ -1,7 +1,7 @@
 {
   "name": "@zipzap-protocol/sdk",
-  "version": "1.5.1",
-  "description": "Official TypeScript SDK for ZipZap Multi-Chain DEX & Bridge Aggregator — 8-chain on-chain DEX aggregation (30+ DEXs) and 77+ chain cross-chain bridging with live auto-discovery & 2-hop hub routing",
+  "version": "1.5.2",
+  "description": "Official TypeScript SDK for ZipZap Multi-Chain DEX & Bridge Aggregator — 8-chain on-chain DEX aggregation (30+ DEXs) and 50+ mainnet cross-chain bridging with live auto-discovery & 2-hop hub routing",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",

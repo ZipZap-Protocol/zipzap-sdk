@@ -1,6 +1,6 @@
 # `@zipzap-protocol/sdk` ⚡
 
-> Official TypeScript SDK for the **ZipZap Multi-Chain DEX & Cross-Chain Bridge Aggregator** — live on-chain DEX aggregation across **8 chains (30+ DEXs)** and cross-chain bridging across **77+ auto-discovered EVM & Solana networks**.
+> Official TypeScript SDK for the **ZipZap Multi-Chain DEX & Cross-Chain Bridge Aggregator** — live on-chain DEX aggregation across **8 chains (30+ DEXs)** and cross-chain bridging across **50+ verified EVM & Solana mainnets**.
 
 [![npm version](https://img.shields.io/npm/v/@zipzap-protocol/sdk.svg)](https://www.npmjs.com/package/@zipzap-protocol/sdk)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
@@ -14,7 +14,7 @@
 - **Live Solana Aggregation:** Multi-DEX SVM routing across Raydium, Orca Whirlpools, Meteora, and Phoenix (Jupiter v1) with classic SPL + Token-2022 balance support.
 - **Executable Calldata & Smart Allowance Checks:** Builds ready-to-sign `ZipZapRouter.swap(...)` calldata (only requesting ERC-20 `approve` when on-chain allowance is insufficient) and serialized Solana `VersionedTransaction`s.
 - **Pre-Flight Simulation & Settlement Decoding:** Dry-run swaps via `eth_call` / `simulateTransaction` and decode `SwapExecuted` logs (actual user output, fee charged, surplus captured).
-- **77+ Chain Cross-Chain Bridge Meta-Aggregator (Auto-Discovered):** Queries **Across**, **Relay**, **deBridge DLN**, and **LI.FI** (Layerswap, Stargate V2, Mayan Swift) in parallel across **77+ live EVM & Solana chains** (including Kaia, Ethereum, Base, Arbitrum, BSC, Polygon, OP, Solana, Avalanche, Monad, HyperEVM, MegaETH, Linea, Scroll, zkSync, and more) with `best_return` vs. `fastest` selection and live ETAs.
+- **50+ Mainnet Cross-Chain Bridge Meta-Aggregator (Auto-Discovered):** Queries **Across**, **Relay**, **deBridge DLN**, and **LI.FI** (Layerswap, Stargate V2, Mayan Swift) in parallel across **50+ verified EVM & Solana mainnets** (including Kaia, Ethereum, Base, Arbitrum, BSC, Polygon, OP, Solana, Avalanche, Monad, HyperEVM, MegaETH, Linea, Scroll, zkSync, and more — strictly mainnet-only with testnet & low-trust filtering) with `best_return` vs. `fastest` selection and live ETAs.
 - **Dynamic Chain Auto-Discovery & Automatic 2-Hop Hub Fallback:** Calls `getSupportedBridgeChains()` to automatically pick up newly launched chains and drop deprecated ones (zero SDK update needed). When no single bridge connects two chains directly (e.g., Kaia -> Manta Pacific), automatically falls back to a **2-hop route** via **Arbitrum One / Base USDC**.
 - **0.00% Upfront Swap Fee:** Surplus-capture fee model on EVM DEX swaps across Kaia (`8217`), Base (`8453`), Arbitrum (`42161`), Ethereum (`1`), BSC (`56`), Polygon (`137`), OP Mainnet (`10`), and Solana (`101`).
 
@@ -69,14 +69,14 @@ const sim = await zipzap.simulateSwap({
 
 console.log("Gas estimate:", sim.gasEstimate, "Will revert:", sim.willRevert);
 
-// 4. Discover all 77+ live bridge chains across LI.FI, Relay, Across & deBridge
+// 4. Discover all 50+ live verified mainnet bridge chains across LI.FI, Relay, Across & deBridge
 const chains = await zipzap.getSupportedBridgeChains();
-console.log(`Live bridge chains: ${chains.length}`);
+console.log(`Live mainnet bridge chains: ${chains.length}`);
 
-// 5. Cross-chain quote across any of the 77+ chains (with automatic 2-hop fallback)
+// 5. Cross-chain quote across any of the 50+ mainnets (with automatic 2-hop fallback)
 const bridge = await zipzap.getCrossChainQuote({
   sourceChainId: 8217, // Kaia
-  destinationChainId: 56, // BSC (or any of the 77+ chains)
+  destinationChainId: 56, // BSC (or any of the 50+ mainnets)
   tokenIn: "USDT",
   tokenOut: "USDT",
   amountIn: "50",

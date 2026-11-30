@@ -1533,6 +1533,41 @@ export class ZipZapClient {
       return this.bridgeChainsCache.chains;
     }
 
+    const TESTNET_NAME_RE = /\b(testnet|sepolia|goerli|holesky|amoy|mumbai|devnet|fuji|bartio|alfajores|chapel)\b/i;
+    const EXCLUDED_CHAIN_IDS = new Set<number>([
+      1337,       // Hyperliquid L1 synthetic (real HyperEVM is 999)
+      2337,       // Lighter synthetic
+      3586256,    // Lighter synthetic
+      728126428,  // TRON (non-EVM)
+      84532,      // Base Sepolia
+      421614,     // Arbitrum Sepolia
+      11155111,   // Ethereum Sepolia
+      11155420,   // OP Sepolia
+      5042002,    // Arc Testnet
+      80002,      // Polygon Amoy
+      97,         // BSC Testnet
+      1001,       // Kaia Kairos Testnet
+      4663,       // Robinhood Chain (non-standard/restricted)
+      5042,       // Arc (pre-mainnet/restricted)
+      988,        // Stable
+      99901,      // Elysium
+    ]);
+    // Reputable established mainnets that may currently be covered by 1 bridge provider
+    const TRUSTED_SINGLE_BRIDGE_MAINNETS = new Set<number>([
+      8217,     // Kaia Mainnet
+      14,       // Flare
+      30,       // Rootstock
+      169,      // Manta Pacific
+      252,      // Fraxtal
+      288,      // Boba Network
+      1329,     // Sei
+      13371,    // Immutable zkEVM
+      42170,    // Arbitrum Nova
+      48900,    // Zircuit
+      60808,    // BOB
+      7777777,  // Zora
+    ]);
+
     const byId = new Map<number, DynamicBridgeChain>();
 
     const upsert = (
@@ -1541,6 +1576,8 @@ export class ZipZapClient {
       meta: { name?: string; vm?: "evm" | "solana"; nativeSymbol?: string; nativeDecimals?: number; logoUri?: string }
     ) => {
       if (!Number.isFinite(chainId) || chainId <= 0) return;
+      if (EXCLUDED_CHAIN_IDS.has(chainId)) return;
+      if (meta.name && TESTNET_NAME_RE.test(meta.name)) return;
       const existing = byId.get(chainId);
       const curated = SUPPORTED_CHAINS[chainId];
       if (existing) {
@@ -1563,12 +1600,13 @@ export class ZipZapClient {
     if (this.lifiApiKey) lifiHeaders["x-lifi-api-key"] = this.lifiApiKey;
 
     await Promise.allSettled([
-      // 1. LI.FI
+      // 1. LI.FI (mainnet only)
       (async () => {
         const res = await this.fetchWithTimeout("https://li.quest/v1/chains?chainTypes=EVM,SVM", { headers: lifiHeaders }, 8000);
         const data: any = await res.json();
         if (!res.ok || !Array.isArray(data?.chains)) return;
         for (const c of data.chains) {
+          if (c.mainnet !== true) continue;
           const isSol = c.chainType === "SVM" || Number(c.id) === 1151111081099710;
           const id = isSol ? 101 : Number(c.id);
           upsert(id, "LI.FI", {
@@ -1580,13 +1618,13 @@ export class ZipZapClient {
           });
         }
       })(),
-      // 2. Relay
+      // 2. Relay (mainnet only)
       (async () => {
         const res = await this.fetchWithTimeout("https://api.relay.link/chains", undefined, 8000);
         const data: any = await res.json();
         if (!res.ok || !Array.isArray(data?.chains)) return;
         for (const c of data.chains) {
-          if (c.disabled) continue;
+          if (c.disabled || c.isTestnet) continue;
           const isSol = Number(c.id) === 792703809;
           if (!isSol && c.vmType && c.vmType !== "evm") continue;
           const id = isSol ? 101 : Number(c.id);
@@ -1634,10 +1672,18 @@ export class ZipZapClient {
       })(),
     ]);
 
-    const chains = Array.from(byId.values()).sort((a, b) => {
-      if (b.bridges.length !== a.bridges.length) return b.bridges.length - a.bridges.length;
-      return a.chainId - b.chainId;
-    });
+    // Keep only established mainnets: 2+ independent bridges OR curated core/trusted mainnet
+    const chains = Array.from(byId.values())
+      .filter(
+        (c) =>
+          c.bridges.length >= 2 ||
+          Boolean(SUPPORTED_CHAINS[c.chainId]) ||
+          TRUSTED_SINGLE_BRIDGE_MAINNETS.has(c.chainId)
+      )
+      .sort((a, b) => {
+        if (b.bridges.length !== a.bridges.length) return b.bridges.length - a.bridges.length;
+        return a.chainId - b.chainId;
+      });
 
     if (chains.length > 0) {
       this.bridgeChainsCache = { fetchedAt: now, chains };
