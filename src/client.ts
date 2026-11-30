@@ -137,8 +137,10 @@ export interface CrossChainQuoteParams {
   priority?: "best_return" | "fastest";
   /** Automatically fall back to a 2-hop route via a liquid hub chain (Arbitrum/Base USDC) if no 1-hop bridge exists (default: true) */
   allowMultiHop?: boolean;
-  /** Automatically pre-swap non-bridgeable source tokens (e.g. KAIA -> USDT on Kaia) via ZipZap DEX before bridging (default: true) */
+  /** Automatically pre-swap non-bridgeable source tokens (e.g. KAIA -> USDT on Kaia) via ZipZap DEX or same-chain bridge swap before bridging (default: true) */
   allowSourceSwap?: boolean;
+  /** Automatically post-swap on destination chain when tokenOut is not directly bridgeable (e.g. Base USDC -> Kaia KAIA via Kaia USDT) (default: true) */
+  allowDestinationSwap?: boolean;
 }
 
 const V3_FEE_TIERS = [100, 500, 3000, 10000] as const;
@@ -2247,48 +2249,136 @@ export class ZipZapClient {
       };
     }
 
-    // Automatic Source Pre-Swap: if tokenIn is not directly bridgeable (e.g. KAIA -> BSC, or any altcoin
-    // on our 8 DEX-aggregated chains), swap tokenIn -> canonical bridge collateral (e.g. USDT on Kaia,
-    // USDC on Base/Arb/Eth/Polygon/OP/Solana) via ZipZap DEX, then bridge (1-hop or 2-hop)!
-    if (params.allowSourceSwap !== false) {
-      const CANONICAL_BRIDGE_COLLATERAL: Record<number, { address: string; symbol: string; decimals: number }> = {
-        8217: { address: "0xd077a400968890eacc75cdc901f0356c943e4fdb", symbol: "USDT", decimals: 6 },
-        8453: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC", decimals: 6 },
-        42161: { address: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", symbol: "USDC", decimals: 6 },
-        1: { address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", symbol: "USDC", decimals: 6 },
-        56: { address: "0x55d398326f99059fF775485246999027B3197955", symbol: "USDT", decimals: 18 },
-        137: { address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", symbol: "USDC", decimals: 6 },
-        10: { address: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", symbol: "USDC", decimals: 6 },
-        101: { address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", symbol: "USDC", decimals: 6 },
-      };
+    const CANONICAL_BRIDGE_COLLATERAL: Record<number, { address: string; symbol: string; decimals: number }> = {
+      8217: { address: "0xd077a400968890eacc75cdc901f0356c943e4fdb", symbol: "USDT", decimals: 6 },
+      8453: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC", decimals: 6 },
+      42161: { address: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", symbol: "USDC", decimals: 6 },
+      1: { address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", symbol: "USDC", decimals: 6 },
+      56: { address: "0x55d398326f99059fF775485246999027B3197955", symbol: "USDT", decimals: 18 },
+      137: { address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", symbol: "USDC", decimals: 6 },
+      10: { address: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", symbol: "USDC", decimals: 6 },
+      101: { address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", symbol: "USDC", decimals: 6 },
+    };
 
-      const collateral = CANONICAL_BRIDGE_COLLATERAL[params.sourceChainId];
+    const resolveChainCollateral = async (chainId: number) => {
+      if (CANONICAL_BRIDGE_COLLATERAL[chainId]) return CANONICAL_BRIDGE_COLLATERAL[chainId];
+      // For any of the 50+ mainnets without a hardcoded collateral, find its verified USDC or USDT
+      try {
+        const tokens = await this.getBridgeTokens(chainId, { limit: 15 });
+        const usdc = tokens.find((t) => t.symbol.toUpperCase() === "USDC");
+        if (usdc) return { address: usdc.address, symbol: usdc.symbol, decimals: usdc.decimals };
+        const usdt = tokens.find((t) => t.symbol.toUpperCase() === "USDT");
+        if (usdt) return { address: usdt.address, symbol: usdt.symbol, decimals: usdt.decimals };
+      } catch {
+        // ignore
+      }
+      return null;
+    };
+
+    // Helper: same-chain swap via ZipZap DEX (if supported) OR via bridge aggregator (LI.FI/Relay) on any of the 50+ mainnets
+    const quoteSameChainSwap = async (
+      chainId: number,
+      tokenInAddr: string,
+      tokenInDec: number,
+      tokenOutAddr: string,
+      tokenOutDec: number,
+      amountInAtomic: string,
+      userAddr: string
+    ): Promise<{
+      via: "zipzap_dex" | "bridge_swap";
+      dexLabel: string;
+      expectedOutAtomic: string;
+      formattedOut: string;
+      rawQuote: any;
+      transactionRequest?: any;
+      approvalAddress?: string;
+    } | null> => {
+      // 1. Try ZipZap on-chain DEX aggregator first if this chain has DEX quoting
+      if (SUPPORTED_CHAINS[chainId]?.dex || SUPPORTED_CHAINS[chainId]?.vm === "solana") {
+        try {
+          const q: any = await this.getQuote({
+            chainId,
+            tokenIn: tokenInAddr,
+            tokenOut: tokenOutAddr,
+            amountIn: amountInAtomic,
+            amountMode: "atomic",
+          });
+          if (q?.quotedExpectedOutput && BigInt(q.quotedExpectedOutput) > 0n) {
+            return {
+              via: "zipzap_dex",
+              dexLabel: q.bestDex || "ZipZap DEX",
+              expectedOutAtomic: String(q.quotedExpectedOutput),
+              formattedOut: q.formattedExpectedOutput,
+              rawQuote: q,
+            };
+          }
+        } catch {
+          // fall through to bridge same-chain swap
+        }
+      }
+      // 2. Fallback: same-chain swap via LI.FI / Relay (works on all 50+ mainnets even without ZipZapRouter!)
+      try {
+        const sameChain = await this.quoteDirectBridge({
+          sourceChainId: chainId,
+          destinationChainId: chainId,
+          tokenIn: tokenInAddr,
+          tokenOut: tokenOutAddr,
+          tokenInDecimals: tokenInDec,
+          tokenOutDecimals: tokenOutDec,
+          amountIn: amountInAtomic,
+          amountMode: "atomic",
+          fromAddress: userAddr,
+          toAddress: userAddr,
+          priority: "best_return",
+        });
+        if (sameChain.found && BigInt(sameChain.quote.estimatedOutput) > 0n) {
+          return {
+            via: "bridge_swap",
+            dexLabel: `${sameChain.quote.aggregator} Swap`,
+            expectedOutAtomic: String(sameChain.quote.estimatedOutput),
+            formattedOut: sameChain.quote.formattedEstimatedOutput,
+            rawQuote: sameChain.quote,
+            transactionRequest: sameChain.quote.transactionRequest,
+            approvalAddress: sameChain.quote.approvalAddress,
+          };
+        }
+      } catch {
+        // ignore
+      }
+      return null;
+    };
+
+    // Automatic Source Pre-Swap: if tokenIn is not directly bridgeable (e.g. KAIA -> Base USDC, or any token
+    // on any of the 50+ mainnets), swap tokenIn -> canonical bridge collateral (USDT/USDC) first, then bridge!
+    if (params.allowSourceSwap !== false) {
+      const collateral = await resolveChainCollateral(params.sourceChainId);
       const alreadyCollateral =
         collateral &&
         (direct.tokenIn.address.toLowerCase() === collateral.address.toLowerCase() ||
           direct.tokenIn.symbol.toUpperCase() === collateral.symbol.toUpperCase());
 
-      if (collateral && !alreadyCollateral && SUPPORTED_CHAINS[params.sourceChainId]) {
+      if (collateral && !alreadyCollateral) {
         try {
-          const preSwap: any = await this.getQuote({
-            chainId: params.sourceChainId,
-            tokenIn: direct.tokenIn.address,
-            tokenOut: collateral.address,
-            amountIn: direct.rawAmount,
-            amountMode: "atomic",
-          });
+          const preSwap = await quoteSameChainSwap(
+            params.sourceChainId,
+            direct.tokenIn.address,
+            direct.tokenIn.decimals,
+            collateral.address,
+            collateral.decimals,
+            direct.rawAmount,
+            direct.fromAddress
+          );
 
-          if (preSwap?.quotedExpectedOutput && BigInt(preSwap.quotedExpectedOutput) > 0n) {
+          if (preSwap) {
             const bridged = await this.getCrossChainQuote({
               ...params,
               tokenIn: collateral.address,
               tokenInDecimals: collateral.decimals,
-              amountIn: String(preSwap.quotedExpectedOutput),
+              amountIn: preSwap.expectedOutAtomic,
               amountMode: "atomic",
               allowSourceSwap: false,
             });
 
-            const preSwapLabel = preSwap.bestDex || "ZipZap DEX";
             const totalDurationSec = Number(bridged.estimatedDurationSeconds || 15) + 3;
             const totalDurationText =
               totalDurationSec < 60
@@ -2300,24 +2390,93 @@ export class ZipZapClient {
               requiresSourceSwap: true,
               tokenIn: direct.tokenIn,
               amountIn: direct.rawAmount,
-              aggregator: `ZipZap DEX -> ${bridged.aggregator}`,
-              bridgeProvider: `${preSwapLabel} -> ${bridged.bridgeProvider}`,
+              aggregator: `${preSwap.via === "zipzap_dex" ? "ZipZap DEX" : preSwap.dexLabel} -> ${bridged.aggregator}`,
+              bridgeProvider: `${preSwap.dexLabel} -> ${bridged.bridgeProvider}`,
               estimatedDurationSeconds: totalDurationSec,
               estimatedDurationText: totalDurationText,
               sourceSwap: {
                 chainId: params.sourceChainId,
-                dex: preSwapLabel,
+                via: preSwap.via,
+                dex: preSwap.dexLabel,
                 tokenIn: direct.tokenIn,
                 bridgeToken: collateral,
-                expectedBridgeInputAtomic: String(preSwap.quotedExpectedOutput),
-                formattedBridgeInput: preSwap.formattedExpectedOutput,
-                quote: preSwap,
+                expectedBridgeInputAtomic: preSwap.expectedOutAtomic,
+                formattedBridgeInput: preSwap.formattedOut,
+                approvalAddress: preSwap.approvalAddress,
+                transactionRequest: preSwap.transactionRequest,
+                quote: preSwap.rawQuote,
               },
               bridgeQuote: bridged,
             };
           }
         } catch {
-          // Fall through to 2-hop hub fallback if source pre-swap fails
+          // Fall through to destination swap / 2-hop hub fallback
+        }
+      }
+    }
+
+    // Automatic Destination Post-Swap: if tokenOut is not directly bridgeable (e.g. Base USDC -> Kaia KAIA),
+    // bridge into destination chain's canonical collateral (e.g. Kaia USDT), then swap into tokenOut!
+    if (params.allowDestinationSwap !== false) {
+      const dstCollateral = await resolveChainCollateral(params.destinationChainId);
+      const alreadyDstCollateral =
+        dstCollateral &&
+        (direct.tokenOut.address.toLowerCase() === dstCollateral.address.toLowerCase() ||
+          direct.tokenOut.symbol.toUpperCase() === dstCollateral.symbol.toUpperCase());
+
+      if (dstCollateral && !alreadyDstCollateral) {
+        try {
+          const bridgedToCollateral = await this.getCrossChainQuote({
+            ...params,
+            tokenOut: dstCollateral.address,
+            tokenOutDecimals: dstCollateral.decimals,
+            allowDestinationSwap: false,
+          });
+
+          const postSwap = await quoteSameChainSwap(
+            params.destinationChainId,
+            dstCollateral.address,
+            dstCollateral.decimals,
+            direct.tokenOut.address,
+            direct.tokenOut.decimals,
+            String(bridgedToCollateral.estimatedOutput),
+            direct.toAddress
+          );
+
+          if (postSwap) {
+            const totalDurationSec = Number(bridgedToCollateral.estimatedDurationSeconds || 15) + 3;
+            const totalDurationText =
+              totalDurationSec < 60
+                ? `~${totalDurationSec}s`
+                : `~${Math.floor(totalDurationSec / 60)}m ${totalDurationSec % 60}s`;
+
+            return {
+              ...bridgedToCollateral,
+              requiresDestinationSwap: true,
+              tokenOut: direct.tokenOut,
+              aggregator: `${bridgedToCollateral.aggregator} -> ${postSwap.via === "zipzap_dex" ? "ZipZap DEX" : postSwap.dexLabel}`,
+              bridgeProvider: `${bridgedToCollateral.bridgeProvider} -> ${postSwap.dexLabel}`,
+              estimatedOutput: postSwap.expectedOutAtomic,
+              formattedEstimatedOutput: postSwap.formattedOut,
+              minOutputAmount: postSwap.expectedOutAtomic,
+              estimatedDurationSeconds: totalDurationSec,
+              estimatedDurationText: totalDurationText,
+              destinationSwap: {
+                chainId: params.destinationChainId,
+                via: postSwap.via,
+                dex: postSwap.dexLabel,
+                bridgeToken: dstCollateral,
+                tokenOut: direct.tokenOut,
+                expectedOutputAtomic: postSwap.expectedOutAtomic,
+                formattedOutput: postSwap.formattedOut,
+                approvalAddress: postSwap.approvalAddress,
+                transactionRequest: postSwap.transactionRequest,
+                quote: postSwap.rawQuote,
+              },
+            };
+          }
+        } catch {
+          // Fall through to 2-hop hub fallback
         }
       }
     }
