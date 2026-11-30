@@ -87,14 +87,27 @@ export interface SimulateSwapParams {
   serializedSolanaTx?: string;
 }
 
+export type BridgeAggregatorName = "Across" | "Relay" | "deBridge DLN" | "LI.FI";
+
+export interface DynamicBridgeChain {
+  chainId: number;
+  name: string;
+  vm: "evm" | "solana";
+  nativeSymbol: string;
+  nativeDecimals: number;
+  logoUri?: string;
+  bridges: BridgeAggregatorName[];
+}
+
 export interface BridgeCandidate {
-  aggregator: "Across" | "Relay" | "deBridge DLN" | "LI.FI";
+  aggregator: BridgeAggregatorName;
   bridgeProvider: string;
   estimatedOutput: string;
   formattedEstimatedOutput: string;
   minOutputAmount: string;
   estimatedDurationSeconds: number;
   estimatedDurationText: string;
+  outputDecimals?: number;
   approvalAddress?: string;
   transactionRequest?: any;
 }
@@ -107,11 +120,17 @@ export interface CrossChainQuoteParams {
   amountIn: string;
   /** Explicitly specify whether amountIn is "atomic" (wei/lamports), "human", or "auto" (default) */
   amountMode?: "auto" | "human" | "atomic";
+  /** Optional input token decimals (auto-resolved for known tokens & native currency; defaults to 18 on EVM, 9 on Solana) */
+  tokenInDecimals?: number;
+  /** Optional output token decimals (auto-resolved from quote response / known tokens) */
+  tokenOutDecimals?: number;
   fromAddress?: string;
   /** Optional destination address (required for EVM <-> Solana swaps if different from fromAddress) */
   toAddress?: string;
   /** Sort winner by highest output ("best_return", default) or shortest fill time ("fastest") */
   priority?: "best_return" | "fastest";
+  /** Automatically fall back to a 2-hop route via a liquid hub chain (Arbitrum/Base USDC) if no 1-hop bridge exists (default: true) */
+  allowMultiHop?: boolean;
 }
 
 const V3_FEE_TIERS = [100, 500, 3000, 10000] as const;
@@ -144,6 +163,8 @@ export class ZipZapClient {
   private readonly rpcUrls: Record<number, string>;
   private readonly jupiterApiKey?: string;
   private readonly lifiApiKey?: string;
+  private bridgeChainsCache: { fetchedAt: number; chains: DynamicBridgeChain[] } | null = null;
+  private static readonly BRIDGE_CHAINS_TTL_MS = 10 * 60 * 1000;
 
   constructor(options: ZipZapClientOptions = {}) {
     this.rpcUrls = options.rpcUrls || {};
@@ -1487,15 +1508,229 @@ export class ZipZapClient {
     }
   }
 
-  public async getCrossChainQuote(params: CrossChainQuoteParams) {
-    const srcChain = this.getChain(params.sourceChainId);
-    const dstChain = this.getChain(params.destinationChainId);
-    const tokenInInfo = resolveToken(params.sourceChainId, params.tokenIn);
-    const tokenOutInfo = resolveToken(params.destinationChainId, params.tokenOut);
-    const fromToken = tokenInInfo?.address || params.tokenIn;
-    const toToken = tokenOutInfo?.address || params.tokenOut;
-    const fromDecimals = tokenInInfo?.decimals ?? (srcChain.vm === "solana" ? 9 : 18);
-    const toDecimals = tokenOutInfo?.decimals ?? (dstChain.vm === "solana" ? 9 : 18);
+  private async fetchWithTimeout(url: string, init?: RequestInit, ms = 9000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    try {
+      return await fetch(url, { ...init, signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Dynamically discovers all currently active bridge chains across LI.FI, Relay,
+   * deBridge DLN, and Across. Automatically picks up newly added chains and drops
+   * deprecated ones with a 10-minute in-memory cache.
+   */
+  public async getSupportedBridgeChains(options?: { forceRefresh?: boolean }): Promise<DynamicBridgeChain[]> {
+    const now = Date.now();
+    if (
+      !options?.forceRefresh &&
+      this.bridgeChainsCache &&
+      now - this.bridgeChainsCache.fetchedAt < ZipZapClient.BRIDGE_CHAINS_TTL_MS
+    ) {
+      return this.bridgeChainsCache.chains;
+    }
+
+    const byId = new Map<number, DynamicBridgeChain>();
+
+    const upsert = (
+      chainId: number,
+      bridge: BridgeAggregatorName,
+      meta: { name?: string; vm?: "evm" | "solana"; nativeSymbol?: string; nativeDecimals?: number; logoUri?: string }
+    ) => {
+      if (!Number.isFinite(chainId) || chainId <= 0) return;
+      const existing = byId.get(chainId);
+      const curated = SUPPORTED_CHAINS[chainId];
+      if (existing) {
+        if (!existing.bridges.includes(bridge)) existing.bridges.push(bridge);
+        if (!existing.logoUri && meta.logoUri) existing.logoUri = meta.logoUri;
+        return;
+      }
+      byId.set(chainId, {
+        chainId,
+        name: curated?.name || meta.name || `Chain ${chainId}`,
+        vm: curated?.vm || meta.vm || (chainId === 101 ? "solana" : "evm"),
+        nativeSymbol: curated?.nativeCurrency.symbol || meta.nativeSymbol || (chainId === 101 ? "SOL" : "ETH"),
+        nativeDecimals: curated?.nativeCurrency.decimals ?? meta.nativeDecimals ?? (chainId === 101 ? 9 : 18),
+        logoUri: meta.logoUri,
+        bridges: [bridge],
+      });
+    };
+
+    const lifiHeaders: Record<string, string> = {};
+    if (this.lifiApiKey) lifiHeaders["x-lifi-api-key"] = this.lifiApiKey;
+
+    await Promise.allSettled([
+      // 1. LI.FI
+      (async () => {
+        const res = await this.fetchWithTimeout("https://li.quest/v1/chains?chainTypes=EVM,SVM", { headers: lifiHeaders }, 8000);
+        const data: any = await res.json();
+        if (!res.ok || !Array.isArray(data?.chains)) return;
+        for (const c of data.chains) {
+          const isSol = c.chainType === "SVM" || Number(c.id) === 1151111081099710;
+          const id = isSol ? 101 : Number(c.id);
+          upsert(id, "LI.FI", {
+            name: c.name,
+            vm: isSol ? "solana" : "evm",
+            nativeSymbol: c.nativeToken?.symbol || c.coin,
+            nativeDecimals: typeof c.nativeToken?.decimals === "number" ? c.nativeToken.decimals : isSol ? 9 : 18,
+            logoUri: c.logoURI,
+          });
+        }
+      })(),
+      // 2. Relay
+      (async () => {
+        const res = await this.fetchWithTimeout("https://api.relay.link/chains", undefined, 8000);
+        const data: any = await res.json();
+        if (!res.ok || !Array.isArray(data?.chains)) return;
+        for (const c of data.chains) {
+          if (c.disabled) continue;
+          const isSol = Number(c.id) === 792703809;
+          if (!isSol && c.vmType && c.vmType !== "evm") continue;
+          const id = isSol ? 101 : Number(c.id);
+          upsert(id, "Relay", {
+            name: c.displayName || c.name,
+            vm: isSol ? "solana" : "evm",
+            nativeSymbol: c.currency?.symbol,
+            nativeDecimals: typeof c.currency?.decimals === "number" ? c.currency.decimals : isSol ? 9 : 18,
+            logoUri: c.iconUrl,
+          });
+        }
+      })(),
+      // 3. deBridge DLN
+      (async () => {
+        const res = await this.fetchWithTimeout("https://dln.debridge.finance/v1.0/supported-chains-info", undefined, 8000);
+        const data: any = await res.json();
+        if (!res.ok || !Array.isArray(data?.chains)) return;
+        for (const c of data.chains) {
+          const rawId = Number(c.chainId);
+          const isSol = rawId === 7565164;
+          const id = isSol ? 101 : Number(c.originalChainId || rawId);
+          if (!isSol && id > 10_000_000) continue; // skip non-EVM synthetic IDs other than Solana
+          upsert(id, "deBridge DLN", {
+            name: c.chainName,
+            vm: isSol ? "solana" : "evm",
+          });
+        }
+      })(),
+      // 4. Across
+      (async () => {
+        const res = await this.fetchWithTimeout("https://app.across.to/api/swap/chains", undefined, 8000);
+        const data: any = await res.json();
+        const list = Array.isArray(data) ? data : data?.chains;
+        if (!res.ok || !Array.isArray(list)) return;
+        for (const c of list) {
+          const rawId = Number(c.chainId ?? c.id);
+          const isSol = rawId === 34268394551451;
+          if (isSol) continue; // Across integration currently routes EVM <-> EVM
+          upsert(rawId, "Across", {
+            name: c.name,
+            vm: "evm",
+            logoUri: c.logoUrl,
+          });
+        }
+      })(),
+    ]);
+
+    const chains = Array.from(byId.values()).sort((a, b) => {
+      if (b.bridges.length !== a.bridges.length) return b.bridges.length - a.bridges.length;
+      return a.chainId - b.chainId;
+    });
+
+    if (chains.length > 0) {
+      this.bridgeChainsCache = { fetchedAt: now, chains };
+    }
+    return chains;
+  }
+
+  private async resolveBridgeChain(chainId: number): Promise<{
+    chainId: number;
+    name: string;
+    vm: "evm" | "solana";
+    nativeSymbol: string;
+    nativeDecimals: number;
+  }> {
+    const curated = SUPPORTED_CHAINS[chainId];
+    if (curated) {
+      return {
+        chainId: curated.chainId,
+        name: curated.name,
+        vm: curated.vm,
+        nativeSymbol: curated.nativeCurrency.symbol,
+        nativeDecimals: curated.nativeCurrency.decimals,
+      };
+    }
+
+    try {
+      const dynamic = await this.getSupportedBridgeChains();
+      const found = dynamic.find((c) => c.chainId === chainId);
+      if (found) {
+        return {
+          chainId: found.chainId,
+          name: found.name,
+          vm: found.vm,
+          nativeSymbol: found.nativeSymbol,
+          nativeDecimals: found.nativeDecimals,
+        };
+      }
+    } catch {
+      // fall through to generic open EVM fallback
+    }
+
+    return {
+      chainId,
+      name: chainId === 101 ? "Solana Mainnet" : `Chain ${chainId}`,
+      vm: chainId === 101 ? "solana" : "evm",
+      nativeSymbol: chainId === 101 ? "SOL" : "ETH",
+      nativeDecimals: chainId === 101 ? 9 : 18,
+    };
+  }
+
+  private async quoteDirectBridge(params: CrossChainQuoteParams) {
+    const [srcChain, dstChain] = await Promise.all([
+      this.resolveBridgeChain(params.sourceChainId),
+      this.resolveBridgeChain(params.destinationChainId),
+    ]);
+
+    const SOL_NATIVE_MINT = "So11111111111111111111111111111111111111112";
+    const SOL_SYSTEM_ADDR = "11111111111111111111111111111111";
+
+    const resolveBridgeToken = (
+      chain: { chainId: number; vm: "evm" | "solana"; nativeSymbol: string; nativeDecimals: number },
+      token: string,
+      explicitDecimals?: number
+    ) => {
+      const known = resolveToken(chain.chainId, token);
+      if (known) {
+        return {
+          address: known.address,
+          symbol: known.symbol,
+          decimals: explicitDecimals ?? known.decimals,
+        };
+      }
+      const upper = token.trim().toUpperCase();
+      if (upper === "NATIVE" || upper === chain.nativeSymbol.toUpperCase()) {
+        return {
+          address: chain.vm === "solana" ? SOL_NATIVE_MINT : ZERO_ADDRESS,
+          symbol: chain.nativeSymbol,
+          decimals: explicitDecimals ?? chain.nativeDecimals,
+        };
+      }
+      return {
+        address: token.trim(),
+        symbol: token.trim(),
+        decimals: explicitDecimals ?? (chain.vm === "solana" ? 9 : 18),
+      };
+    };
+
+    const tokenInResolved = resolveBridgeToken(srcChain, params.tokenIn, params.tokenInDecimals);
+    const tokenOutResolved = resolveBridgeToken(dstChain, params.tokenOut, params.tokenOutDecimals);
+    const fromToken = tokenInResolved.address;
+    const toToken = tokenOutResolved.address;
+    const fromDecimals = tokenInResolved.decimals;
+    const fallbackToDecimals = tokenOutResolved.decimals;
     const rawAmount = parseAtomicAmount(params.amountIn, fromDecimals, params.amountMode);
 
     const defaultEvmAddr = "0x6Bc5569f6cfa6c6F947B72a39818f8CE5900158F";
@@ -1513,22 +1748,9 @@ export class ZipZapClient {
       return rem > 0 ? `~${mins}m ${rem}s` : `~${mins}m`;
     };
 
-    const SOL_NATIVE_MINT = "So11111111111111111111111111111111111111112";
-    const SOL_SYSTEM_ADDR = "11111111111111111111111111111111";
-
-    const fetchWithTimeout = async (url: string, init?: RequestInit, ms = 9000) => {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), ms);
-      try {
-        return await fetch(url, { ...init, signal: ctrl.signal });
-      } finally {
-        clearTimeout(timer);
-      }
-    };
-
     const bridgeFeeBps = PROTOCOL_BRIDGE_FEE.feeBps;
 
-    // 1. LI.FI (Layerswap, Stargate V2, Mayan Swift, Across, Squid — covers Kaia 2-way, Solana, & all EVM)
+    // 1. LI.FI (65+ chains: EVM & Solana)
     const lifiTask = (async (): Promise<BridgeCandidate | null> => {
       try {
         const lifiFromChain = params.sourceChainId === 101 ? "1151111081099710" : String(params.sourceChainId);
@@ -1553,22 +1775,25 @@ export class ZipZapClient {
         if (this.lifiApiKey) {
           lifiHeaders["x-lifi-api-key"] = this.lifiApiKey;
         }
-        const res = await fetchWithTimeout(`https://li.quest/v1/quote?${query.toString()}`, {
+        const res = await this.fetchWithTimeout(`https://li.quest/v1/quote?${query.toString()}`, {
           headers: lifiHeaders,
         });
         const data: any = await res.json();
         if (!res.ok || !data?.estimate?.toAmount) return null;
         const toAmount = String(data.estimate.toAmount);
         if (BigInt(toAmount) <= 0n) return null;
+        const outDec =
+          typeof data?.action?.toToken?.decimals === "number" ? data.action.toToken.decimals : fallbackToDecimals;
         const durationSec = Number(data.estimate.executionDuration || 30);
         return {
           aggregator: "LI.FI",
           bridgeProvider: data.toolDetails?.name || data.tool || "LI.FI",
           estimatedOutput: toAmount,
-          formattedEstimatedOutput: formatUnits(BigInt(toAmount), toDecimals),
+          formattedEstimatedOutput: formatUnits(BigInt(toAmount), outDec),
           minOutputAmount: String(data.estimate.toAmountMin || toAmount),
           estimatedDurationSeconds: durationSec,
           estimatedDurationText: formatDuration(durationSec),
+          outputDecimals: outDec,
           approvalAddress: data.estimate.approvalAddress,
           transactionRequest: data.transactionRequest || null,
         };
@@ -1577,7 +1802,7 @@ export class ZipZapClient {
       }
     })();
 
-    // 2. Relay (1-second intent fills across EVM <-> EVM and EVM <-> Solana)
+    // 2. Relay (58+ chains: 1-second intent fills across EVM & Solana)
     const relayTask = (async (): Promise<BridgeCandidate | null> => {
       try {
         const relayFromChain = params.sourceChainId === 101 ? 792703809 : params.sourceChainId;
@@ -1604,7 +1829,7 @@ export class ZipZapClient {
           ],
         };
 
-        const res = await fetchWithTimeout("https://api.relay.link/quote", {
+        const res = await this.fetchWithTimeout("https://api.relay.link/quote", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(relayPayload),
@@ -1612,16 +1837,21 @@ export class ZipZapClient {
         const data: any = await res.json();
         const outAmt = data?.details?.currencyOut?.amount;
         if (!res.ok || !outAmt || BigInt(outAmt) <= 0n) return null;
+        const outDec =
+          typeof data?.details?.currencyOut?.currency?.decimals === "number"
+            ? data.details.currencyOut.currency.decimals
+            : fallbackToDecimals;
         const durationSec = Number(data?.details?.timeEstimate || 2);
         const firstStepTx = data?.steps?.[0]?.items?.[0]?.data || null;
         return {
           aggregator: "Relay",
           bridgeProvider: "Relay Intent Bridge",
           estimatedOutput: String(outAmt),
-          formattedEstimatedOutput: formatUnits(BigInt(outAmt), toDecimals),
+          formattedEstimatedOutput: formatUnits(BigInt(outAmt), outDec),
           minOutputAmount: String(data?.details?.currencyOut?.minimumAmount || outAmt),
           estimatedDurationSeconds: durationSec,
           estimatedDurationText: formatDuration(durationSec),
+          outputDecimals: outDec,
           transactionRequest: firstStepTx,
         };
       } catch {
@@ -1629,7 +1859,7 @@ export class ZipZapClient {
       }
     })();
 
-    // 3. deBridge DLN (fast intent fills across EVM <-> EVM and EVM <-> Solana)
+    // 3. deBridge DLN (19+ chains: fast intent fills across EVM & Solana)
     const debridgeTask = (async (): Promise<BridgeCandidate | null> => {
       try {
         const dlnFromChain = params.sourceChainId === 101 ? "7565164" : String(params.sourceChainId);
@@ -1650,20 +1880,25 @@ export class ZipZapClient {
           affiliateFeePercent: (bridgeFeeBps / 100).toString(),
           affiliateFeeRecipient: dlnAffiliateRecipient,
         });
-        const res = await fetchWithTimeout(`https://dln.debridge.finance/v1.0/dln/order/quote?${query.toString()}`);
+        const res = await this.fetchWithTimeout(`https://dln.debridge.finance/v1.0/dln/order/quote?${query.toString()}`);
         const data: any = await res.json();
         const outAmt = data?.estimation?.dstChainTokenOut?.amount;
         if (!res.ok || !outAmt || BigInt(outAmt) <= 0n) return null;
+        const outDec =
+          typeof data?.estimation?.dstChainTokenOut?.decimals === "number"
+            ? data.estimation.dstChainTokenOut.decimals
+            : fallbackToDecimals;
         const minAmt = data?.estimation?.dstChainTokenOut?.recommendedAmount || outAmt;
         const durationSec = Number(data?.order?.approximateFulfillmentDelay || 5);
         return {
           aggregator: "deBridge DLN",
           bridgeProvider: "deBridge DLN",
           estimatedOutput: String(outAmt),
-          formattedEstimatedOutput: formatUnits(BigInt(outAmt), toDecimals),
+          formattedEstimatedOutput: formatUnits(BigInt(outAmt), outDec),
           minOutputAmount: String(minAmt),
           estimatedDurationSeconds: durationSec,
           estimatedDurationText: formatDuration(durationSec),
+          outputDecimals: outDec,
           transactionRequest: null,
         };
       } catch {
@@ -1671,7 +1906,7 @@ export class ZipZapClient {
       }
     })();
 
-    // 4. Across Protocol Swap API (instant intent fills + executable calldata across Ethereum, Base, Arbitrum, Optimism, Polygon, BSC)
+    // 4. Across Protocol Swap API (24+ chains: instant intent fills + executable calldata)
     const acrossTask = (async (): Promise<BridgeCandidate | null> => {
       try {
         if (srcChain.vm !== "evm" || dstChain.vm !== "evm") return null;
@@ -1687,20 +1922,23 @@ export class ZipZapClient {
           appFee: (bridgeFeeBps / 10000).toString(),
           appFeeRecipient: PROTOCOL_BRIDGE_FEE.evmRecipient,
         });
-        const res = await fetchWithTimeout(`https://app.across.to/api/swap/approval?${query.toString()}`);
+        const res = await this.fetchWithTimeout(`https://app.across.to/api/swap/approval?${query.toString()}`);
         const data: any = await res.json();
         const outAmt = data?.expectedOutputAmount;
         if (!res.ok || !outAmt || BigInt(outAmt) <= 0n) return null;
+        const outDec =
+          typeof data?.outputToken?.decimals === "number" ? data.outputToken.decimals : fallbackToDecimals;
         const minAmt = data?.minOutputAmount || outAmt;
         const durationSec = Number(data?.expectedFillTime || 2);
         return {
           aggregator: "Across",
           bridgeProvider: "Across Protocol V3",
           estimatedOutput: String(outAmt),
-          formattedEstimatedOutput: formatUnits(BigInt(outAmt), toDecimals),
+          formattedEstimatedOutput: formatUnits(BigInt(outAmt), outDec),
           minOutputAmount: String(minAmt),
           estimatedDurationSeconds: durationSec,
           estimatedDurationText: formatDuration(durationSec),
+          outputDecimals: outDec,
           approvalAddress: data?.swapTx?.to,
           transactionRequest: data?.swapTx || null,
         };
@@ -1714,9 +1952,16 @@ export class ZipZapClient {
     );
 
     if (candidates.length === 0) {
-      throw new Error(
-        `No cross-chain bridge route found for ${srcChain.name} -> ${dstChain.name} (${tokenInInfo?.symbol || fromToken} -> ${tokenOutInfo?.symbol || toToken})`
-      );
+      return {
+        found: false as const,
+        srcChain,
+        dstChain,
+        tokenIn: { address: fromToken, symbol: tokenInResolved.symbol, decimals: fromDecimals },
+        tokenOut: { address: toToken, symbol: tokenOutResolved.symbol, decimals: fallbackToDecimals },
+        rawAmount,
+        fromAddress,
+        toAddress,
+      };
     }
 
     const byBestReturn = [...candidates].sort((a, b) => {
@@ -1734,40 +1979,185 @@ export class ZipZapClient {
 
     const priority = params.priority || "best_return";
     const winner = priority === "fastest" ? byFastest[0] : byBestReturn[0];
+    const resolvedToDecimals = winner.outputDecimals ?? fallbackToDecimals;
 
     return {
-      success: true,
-      priority,
-      bridgeFeeBps,
-      sourceChain: { chainId: srcChain.chainId, name: srcChain.name },
-      destinationChain: { chainId: dstChain.chainId, name: dstChain.name },
-      tokenIn: { address: fromToken, symbol: tokenInInfo?.symbol || params.tokenIn, decimals: fromDecimals },
-      tokenOut: { address: toToken, symbol: tokenOutInfo?.symbol || params.tokenOut, decimals: toDecimals },
-      amountIn: rawAmount,
-      aggregator: winner.aggregator,
-      bridgeProvider: winner.bridgeProvider,
-      estimatedOutput: winner.estimatedOutput,
-      formattedEstimatedOutput: winner.formattedEstimatedOutput,
-      minOutputAmount: winner.minOutputAmount,
-      estimatedDurationSeconds: winner.estimatedDurationSeconds,
-      estimatedDurationText: winner.estimatedDurationText,
-      approvalAddress: winner.approvalAddress,
-      transactionRequest: winner.transactionRequest,
-      bestReturnBridge: {
-        aggregator: byBestReturn[0].aggregator,
-        bridgeProvider: byBestReturn[0].bridgeProvider,
-        formattedEstimatedOutput: byBestReturn[0].formattedEstimatedOutput,
-        estimatedDurationSeconds: byBestReturn[0].estimatedDurationSeconds,
-        estimatedDurationText: byBestReturn[0].estimatedDurationText,
+      found: true as const,
+      quote: {
+        success: true,
+        isMultiHop: false,
+        priority,
+        bridgeFeeBps,
+        sourceChain: { chainId: srcChain.chainId, name: srcChain.name },
+        destinationChain: { chainId: dstChain.chainId, name: dstChain.name },
+        tokenIn: { address: fromToken, symbol: tokenInResolved.symbol, decimals: fromDecimals },
+        tokenOut: { address: toToken, symbol: tokenOutResolved.symbol, decimals: resolvedToDecimals },
+        amountIn: rawAmount,
+        aggregator: winner.aggregator,
+        bridgeProvider: winner.bridgeProvider,
+        estimatedOutput: winner.estimatedOutput,
+        formattedEstimatedOutput: winner.formattedEstimatedOutput,
+        minOutputAmount: winner.minOutputAmount,
+        estimatedDurationSeconds: winner.estimatedDurationSeconds,
+        estimatedDurationText: winner.estimatedDurationText,
+        approvalAddress: winner.approvalAddress,
+        transactionRequest: winner.transactionRequest,
+        bestReturnBridge: {
+          aggregator: byBestReturn[0].aggregator,
+          bridgeProvider: byBestReturn[0].bridgeProvider,
+          formattedEstimatedOutput: byBestReturn[0].formattedEstimatedOutput,
+          estimatedDurationSeconds: byBestReturn[0].estimatedDurationSeconds,
+          estimatedDurationText: byBestReturn[0].estimatedDurationText,
+        },
+        fastestBridge: {
+          aggregator: byFastest[0].aggregator,
+          bridgeProvider: byFastest[0].bridgeProvider,
+          formattedEstimatedOutput: byFastest[0].formattedEstimatedOutput,
+          estimatedDurationSeconds: byFastest[0].estimatedDurationSeconds,
+          estimatedDurationText: byFastest[0].estimatedDurationText,
+        },
+        candidates: byBestReturn,
       },
-      fastestBridge: {
-        aggregator: byFastest[0].aggregator,
-        bridgeProvider: byFastest[0].bridgeProvider,
-        formattedEstimatedOutput: byFastest[0].formattedEstimatedOutput,
-        estimatedDurationSeconds: byFastest[0].estimatedDurationSeconds,
-        estimatedDurationText: byFastest[0].estimatedDurationText,
-      },
-      candidates: byBestReturn,
     };
+  }
+
+  public async getCrossChainQuote(params: CrossChainQuoteParams) {
+    const direct = await this.quoteDirectBridge(params);
+    if (direct.found) {
+      return direct.quote;
+    }
+
+    // Automatic 2-hop hub fallback when no single bridge connects sourceChainId -> destinationChainId
+    if (params.allowMultiHop !== false) {
+      const HUB_CHAINS = [
+        {
+          chainId: 42161,
+          name: "Arbitrum One",
+          usdcAddress: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+          usdcDecimals: 6,
+        },
+        {
+          chainId: 8453,
+          name: "Base Mainnet",
+          usdcAddress: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          usdcDecimals: 6,
+        },
+      ].filter((h) => h.chainId !== params.sourceChainId && h.chainId !== params.destinationChainId);
+
+      const defaultEvmAddr = "0x6Bc5569f6cfa6c6F947B72a39818f8CE5900158F";
+      const hubAddress =
+        direct.srcChain.vm === "evm"
+          ? direct.fromAddress
+          : direct.dstChain.vm === "evm"
+            ? direct.toAddress
+            : defaultEvmAddr;
+
+      const multiHopCandidates = (
+        await Promise.all(
+          HUB_CHAINS.map(async (hub) => {
+            const hop1 = await this.quoteDirectBridge({
+              sourceChainId: params.sourceChainId,
+              destinationChainId: hub.chainId,
+              tokenIn: params.tokenIn,
+              tokenOut: hub.usdcAddress,
+              tokenInDecimals: params.tokenInDecimals,
+              tokenOutDecimals: hub.usdcDecimals,
+              amountIn: params.amountIn,
+              amountMode: params.amountMode,
+              fromAddress: direct.fromAddress,
+              toAddress: hubAddress,
+              priority: params.priority,
+            });
+            if (!hop1.found) return null;
+
+            const hop2 = await this.quoteDirectBridge({
+              sourceChainId: hub.chainId,
+              destinationChainId: params.destinationChainId,
+              tokenIn: hub.usdcAddress,
+              tokenOut: params.tokenOut,
+              tokenInDecimals: hub.usdcDecimals,
+              tokenOutDecimals: params.tokenOutDecimals,
+              amountIn: hop1.quote.estimatedOutput,
+              amountMode: "atomic",
+              fromAddress: hubAddress,
+              toAddress: direct.toAddress,
+              priority: params.priority,
+            });
+            if (!hop2.found) return null;
+
+            return { hub, hop1: hop1.quote, hop2: hop2.quote };
+          })
+        )
+      ).filter((r): r is NonNullable<typeof r> => r !== null);
+
+      if (multiHopCandidates.length > 0) {
+        const priority = params.priority || "best_return";
+        const sorted = [...multiHopCandidates].sort((a, b) => {
+          const durA = a.hop1.estimatedDurationSeconds + a.hop2.estimatedDurationSeconds;
+          const durB = b.hop1.estimatedDurationSeconds + b.hop2.estimatedDurationSeconds;
+          if (priority === "fastest" && durA !== durB) return durA - durB;
+          const diff = BigInt(b.hop2.estimatedOutput) - BigInt(a.hop2.estimatedOutput);
+          return diff > 0n ? 1 : diff < 0n ? -1 : durA - durB;
+        });
+
+        const best = sorted[0];
+        const totalDurationSec = best.hop1.estimatedDurationSeconds + best.hop2.estimatedDurationSeconds;
+        const formatDuration = (sec: number): string => {
+          const s = Math.max(1, Math.round(sec));
+          if (s < 60) return `~${s}s`;
+          const mins = Math.floor(s / 60);
+          const rem = s % 60;
+          return rem > 0 ? `~${mins}m ${rem}s` : `~${mins}m`;
+        };
+        const totalDurationText = formatDuration(totalDurationSec);
+
+        return {
+          success: true,
+          isMultiHop: true,
+          priority,
+          bridgeFeeBps: PROTOCOL_BRIDGE_FEE.feeBps,
+          sourceChain: best.hop1.sourceChain,
+          destinationChain: best.hop2.destinationChain,
+          hubChain: {
+            chainId: best.hub.chainId,
+            name: best.hub.name,
+            hubTokenSymbol: "USDC",
+            hubTokenAddress: best.hub.usdcAddress,
+          },
+          tokenIn: best.hop1.tokenIn,
+          tokenOut: best.hop2.tokenOut,
+          amountIn: best.hop1.amountIn,
+          aggregator: `${best.hop1.aggregator} -> ${best.hop2.aggregator}`,
+          bridgeProvider: `${best.hop1.bridgeProvider} -> ${best.hop2.bridgeProvider}`,
+          estimatedOutput: best.hop2.estimatedOutput,
+          formattedEstimatedOutput: best.hop2.formattedEstimatedOutput,
+          minOutputAmount: best.hop2.minOutputAmount,
+          estimatedDurationSeconds: totalDurationSec,
+          estimatedDurationText: totalDurationText,
+          approvalAddress: best.hop1.approvalAddress,
+          transactionRequest: best.hop1.transactionRequest,
+          bestReturnBridge: {
+            aggregator: `${best.hop1.aggregator} -> ${best.hop2.aggregator}`,
+            bridgeProvider: `${best.hop1.bridgeProvider} -> ${best.hop2.bridgeProvider}`,
+            formattedEstimatedOutput: best.hop2.formattedEstimatedOutput,
+            estimatedDurationSeconds: totalDurationSec,
+            estimatedDurationText: totalDurationText,
+          },
+          fastestBridge: {
+            aggregator: `${best.hop1.aggregator} -> ${best.hop2.aggregator}`,
+            bridgeProvider: `${best.hop1.bridgeProvider} -> ${best.hop2.bridgeProvider}`,
+            formattedEstimatedOutput: best.hop2.formattedEstimatedOutput,
+            estimatedDurationSeconds: totalDurationSec,
+            estimatedDurationText: totalDurationText,
+          },
+          candidates: [],
+          hops: [best.hop1, best.hop2],
+        };
+      }
+    }
+
+    throw new Error(
+      `No cross-chain bridge route found for ${direct.srcChain.name} -> ${direct.dstChain.name} (${direct.tokenIn.symbol} -> ${direct.tokenOut.symbol})`
+    );
   }
 }
